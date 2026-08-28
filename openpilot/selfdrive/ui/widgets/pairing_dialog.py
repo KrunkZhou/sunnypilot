@@ -1,6 +1,7 @@
 import raylib_nb as rl
 import time
 
+from openpilot.common.api.comma_connect import CONNECT_HOST, CONNECT_DOMAIN
 from openpilot.common.qrcode import make_texture
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.ui.widgets import Widget
@@ -24,11 +25,14 @@ class PairingDialog(Widget):
     self._close_btn = IconButton(gui_app.texture("icons/close.png", 80, 80))
     self._close_btn.set_click_callback(gui_app.pop_widget)
 
+  def _get_pairing_url(self) -> str:
+    return ui_state.prime_state.get_pairing_url()
+
   def _generate_qr_code(self) -> None:
     try:
       if self.qr_texture and self.qr_texture.id != 0:
         rl.unload_texture(self.qr_texture)
-      self.qr_texture = make_texture(ui_state.prime_state.get_pairing_url())
+      self.qr_texture = make_texture(self._get_pairing_url())
     except Exception:
       cloudlog.exception("QR code generation failed")
       self.qr_texture = None
@@ -61,7 +65,7 @@ class PairingDialog(Widget):
     y += close_size + 40
 
     # Title
-    title = tr("Pair your device to your comma account")
+    title = tr("Pair your device to your account")
     title_font = gui_app.font(FontWeight.NORMAL)
     left_width = int(content_rect.width * 0.5 - 15)
 
@@ -86,9 +90,9 @@ class PairingDialog(Widget):
 
   def _render_instructions(self, rect: rl.Rectangle) -> None:
     instructions = [
-      tr("Go to https://connect.comma.ai on your phone"),
+      tr("Go to {} on your phone").format(CONNECT_HOST),
       tr("Click \"add new device\" and scan the QR code on the right"),
-      tr("Bookmark connect.comma.ai to your home screen to use it like an app"),
+      tr("Bookmark {} to your home screen to use it like an app").format(CONNECT_DOMAIN),
     ]
 
     font = gui_app.font(FontWeight.BOLD)
