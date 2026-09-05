@@ -12,6 +12,7 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog, Bi
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.sunnylink import SunnylinkLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.models import ModelsLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.bluetooth import BluetoothLayoutMici
+from openpilot.selfdrive.ui.sunnypilot.mici.layouts.sentry import SentryLayoutMici
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
@@ -57,6 +58,10 @@ class SettingsLayoutSP(OP.SettingsLayout):
                                       gui_app.texture("../../sunnypilot/selfdrive/assets/offroad/icon_bluetooth.png", ICON_SIZE, ICON_SIZE))
     bluetooth_btn.set_click_callback(lambda: gui_app.push_widget(bluetooth_panel))
 
+    sentry_panel = SentryLayoutMici()
+    sentry_btn = SettingsBigButton("sentry", "", gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64))
+    sentry_btn.set_click_callback(lambda: gui_app.push_widget(sentry_panel))
+
     # onroad: enable button sits at the front (left of toggles)
     self._enable_offroad_btn_onroad = BigCircleButton(self.icon_offroad_enable, red=True)
     self._enable_offroad_btn_onroad.set_click_callback(lambda: self._handle_always_offroad(True))
@@ -74,6 +79,7 @@ class SettingsLayoutSP(OP.SettingsLayout):
     items = self._scroller._items.copy()
 
     items.insert(1, models_btn)
+    items.insert(2, sentry_btn)
     items.insert(5, sunnylink_btn)
     items.insert(items.index(network_btn) + 1, bluetooth_btn)
 
