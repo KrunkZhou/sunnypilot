@@ -422,6 +422,12 @@ def getMessage(service: str, timeout: int = 1000) -> dict:
 
 
 @dispatcher.add_method
+def getVehicleState() -> dict:
+  from openpilot.system.vehicle_telemetry.collector import get_vehicle_state
+  return get_vehicle_state()
+
+
+@dispatcher.add_method
 def getDeviceSettings() -> dict:
   from openpilot.sunnypilot.system.remote_settings import get_device_settings
   return get_device_settings()
@@ -1287,6 +1293,7 @@ def main(exit_event: threading.Event | None = None):
     for process in (session, clip_worker):
       if process is not None:
         process.kill()
+
 
 
 if __name__ == "__main__":
