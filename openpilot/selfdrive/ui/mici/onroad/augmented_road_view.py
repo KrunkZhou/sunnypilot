@@ -191,7 +191,7 @@ class AugmentedRoadView(CameraView):
                                        text_color=rl.Color(255, 255, 255, 255),
                                        alignment=TextAlignment.LEFT,
                                        alignment_vertical=TextAlignmentVertical.TOP)
-    self._offroad_sublabel = UnifiedLabel("to use sunnypilot", 40, FontWeight.ROMAN,
+    self._offroad_sublabel = UnifiedLabel("to continue", 40, FontWeight.ROMAN,
                                           text_color=rl.Color(255, 255, 255, int(255 * 0.65)),
                                           alignment=TextAlignment.LEFT)
 
@@ -216,7 +216,7 @@ class AugmentedRoadView(CameraView):
     else:
       self._offroad_label.set_text("start the car")
       self._offroad_label.set_font_size(46)
-      self._offroad_sublabel.set_text("to use sunnypilot")
+      self._offroad_sublabel.set_text("to continue")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     # Don't trigger click callback if bookmark was triggered
