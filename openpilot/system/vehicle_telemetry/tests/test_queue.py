@@ -126,6 +126,51 @@ class TestQueue(unittest.TestCase):
     self.assertEqual(self.collector.publish(10 * NANO, True)["availability"], "unknown")
     self.assertFalse(self.db.meta("invalidated", False))
 
+  def test_audi_payload_keeps_original_metric_shape(self):
+    payload = self.make_payload()
+    self.assertEqual(set(payload["snapshot"]["metrics"]), {"fuel_percent", "fuel_liters", "odometer_km"})
+
+  def test_tesla_battery_and_odometer_keep_observation_times_through_upload_and_restart(self):
+    self.collector.select_vehicle("vin:tesla", "TESLA_MODEL_3", True)
+    self.collector.clock = trusted()
+    self.collector.select_segment(("route", 0), 10 * NANO)
+    self.collector.update_samples({"battery_percent": (0., 10 * NANO, "tesla:battery"),
+                                   "odometer_km": (54321.7, 9 * NANO, "tesla:odometer")})
+    snapshot = self.collector.publish(11 * NANO, True)["snapshot"]
+    self.assertEqual(snapshot["metrics"]["battery_percent"]["value"], 0.)
+    self.assertEqual(snapshot["metrics"]["odometer_km"]["value"], 54321.7)
+    self.assertFalse(snapshot["metrics"]["fuel_percent"]["supported"])
+    self.assertFalse(snapshot["metrics"]["fuel_liters"]["supported"])
+    self.assertNotEqual(snapshot["metrics"]["battery_percent"]["observed_at"],
+                        snapshot["metrics"]["odometer_km"]["observed_at"])
+    self.collector.select_segment(None, 12 * NANO)
+    self.db.save_latest(snapshot)
+    restarted = Collector(self.db, self.stage, trusted(), BOOT)
+    restarted.select_vehicle("vin:tesla", "TESLA_MODEL_3", True)
+    cached = restarted.publish(30 * NANO, False)
+    self.assertEqual(cached["availability"], "last_known")
+    self.assertEqual(cached["snapshot"]["metrics"], snapshot["metrics"])
+
+    bodies = []
+    now = [0]
+
+    def send(body):
+      bodies.append(body)
+      if len(bodies) == 1:
+        raise TimeoutError
+      record = json.loads(body)["records"][0]
+      metrics = record["payload"]["snapshot"]["metrics"]
+      self.assertEqual(metrics, snapshot["metrics"])
+      return 200, {"results": [{"record_id": record["record_id"], "payload_sha256": record["payload_sha256"],
+                                "status": "accepted"}]}, None
+
+    uploader = Uploader(self.db, send, lambda: now[0], lambda: 1)
+    self.assertFalse(uploader.step())
+    now[0] = 5 * NANO
+    self.assertTrue(uploader.step())
+    self.assertEqual(bodies[0], bodies[1])
+    self.assertFalse(uploader.step())
+
   def test_restart_preserves_compatible_cached_readings_without_faking_current_frames(self):
     payload = self.make_payload()
     original = payload["snapshot"]["metrics"]
@@ -302,6 +347,19 @@ class TestQueue(unittest.TestCase):
     self.assertEqual(self.collector.publish(13 * NANO, True)["availability"], "unsupported")
     self.assertIsNone(self.db.meta("latest"))
     self.assertTrue(self.db.meta("invalidated"))
+
+  def test_switching_back_to_audi_does_not_reuse_tesla_measurements(self):
+    self.collector.clock = trusted()
+    self.collector.select_vehicle("vin:tesla", "TESLA_MODEL_3", True)
+    self.collector.update_samples({"battery_percent": (75., 10 * NANO, "tesla:battery"),
+                                   "odometer_km": (54321.7, 10 * NANO, "tesla:odometer")})
+    self.collector.publish(11 * NANO, True)
+    self.collector.select_vehicle("vin:audi", "AUDI_A3_MK3", True)
+    self.collector.update_samples({"fuel_percent": (50., 12 * NANO, "vw:fuel")})
+    snapshot = self.collector.publish(13 * NANO, True)["snapshot"]
+    self.assertNotIn("battery_percent", snapshot["metrics"])
+    self.assertEqual(snapshot["metrics"]["fuel_percent"]["value"], 50.)
+    self.assertIsNone(snapshot["metrics"]["odometer_km"]["value"])
 
   def test_native_segment_locks_not_wall_minutes(self):
     for segment in (0, 3):

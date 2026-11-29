@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from openpilot.system.vehicle_telemetry.clock import NANO, MessageClock, TrustedClock, boot_id, boot_ns, ntp_synchronized
-from openpilot.system.vehicle_telemetry.state import METRICS, timestamp_seconds, utc_timestamp, valid_snapshot, vehicle_identity
+from openpilot.system.vehicle_telemetry.state import METRICS, REQUIRED_METRICS, timestamp_seconds, utc_timestamp, valid_snapshot, vehicle_identity
 from openpilot.system.vehicle_telemetry.store import Outbox, Staging
 from openpilot.system.vehicle_telemetry.uploader import RECOVERED, upload_loop
 
@@ -172,7 +172,8 @@ class Collector:
     self.resolve_samples(samples)
     if generated_utc is None:
       generated_utc = self.clock.utc(generated)
-    metrics = {name: {"supported": False, "value": None} for name in METRICS}
+    # Keep legacy fuel snapshots byte-compatible; battery is an optional v1 metric.
+    metrics = {name: {"supported": False, "value": None} for name in METRICS if name in REQUIRED_METRICS}
     for name, (value, measured, source, observed) in samples.items():
       if supported and (measured is None or measured <= generated):
         metrics[name] = {"supported": True, "value": value, "observed_at": observed, "source": source}
