@@ -4,7 +4,8 @@ import math
 import re
 from datetime import UTC, datetime
 
-METRICS = {"fuel_percent": 100, "fuel_liters": 10000, "odometer_km": 1e8}
+METRICS = {"fuel_percent": 100, "fuel_liters": 10000, "odometer_km": 1e8, "battery_percent": 100}
+REQUIRED_METRICS = {"fuel_percent", "fuel_liters", "odometer_km"}
 MAX_ORDER = (1 << 53) - 1
 
 
@@ -33,10 +34,10 @@ def valid_snapshot(value) -> bool:
     if not all(isinstance(value.get(key), str) and 0 < len(value[key]) <= 256 for key in ("vehicle_id", "vehicle_fingerprint")):
       return False
     generated = timestamp_seconds(value["generated_at"])
-    if set(value["metrics"]) != set(METRICS):
+    if not isinstance(value["metrics"], dict) or not REQUIRED_METRICS <= value["metrics"].keys() <= METRICS.keys():
       return False
-    for key, maximum in METRICS.items():
-      metric = value["metrics"][key]
+    for key, metric in value["metrics"].items():
+      maximum = METRICS[key]
       if type(metric.get("supported")) is not bool:
         return False
       if metric["supported"] and not value["vehicle_supported"]:
