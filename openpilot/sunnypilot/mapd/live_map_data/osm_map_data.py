@@ -56,13 +56,13 @@ class OsmMapData(BaseMapData):
       return map_speed_limit
 
     # The database is a fallback for the current limit, using only a live GPS fix.
-    location = self.sm['liveLocationKalman']
-    if not (self.sm.alive['liveLocationKalman'] and self.sm.valid['liveLocationKalman'] and
-            self.localizer_valid and location.gpsOK and location.calibratedOrientationNED.valid):
+    location = self.sm['gpsLocationSP']
+    if not (self.sm.alive['gpsLocationSP'] and self.sm.valid['gpsLocationSP'] and
+            self.localizer_valid and location.gpsOK and location.hasFix and location.fused):
       return 0.0
-    location_time = self.sm.logMonoTime['liveLocationKalman'] * 1e-9
-    # C++ locationd timestamps include suspend time on Linux (CLOCK_BOOTTIME).
-    now = time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+    location_time = self.sm.logMonoTime['gpsLocationSP'] * 1e-9
+    # Python gps_fuser timestamps use MONOTONIC, excluding suspended time.
+    now = time.monotonic()
     if location_time <= 0.0 or not 0.0 <= now - location_time <= MAX_DATABASE_LOCATION_AGE:
       return 0.0
 

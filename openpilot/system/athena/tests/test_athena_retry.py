@@ -2,6 +2,8 @@
 import ast
 from collections.abc import Callable
 from pathlib import Path
+import math
+import multiprocessing
 import random
 import sys
 import threading
@@ -85,10 +87,10 @@ class FakeSubMaster:
 @pytest.fixture
 def retry_code():
   tree = ast.parse(ATHENA.read_text())
-  names = {"backoff", "RetryNetworkMonitor", "wait_for_retry", "main"}
+  names = {"backoff", "RetryNetworkMonitor", "wait_for_retry", "run_session", "run_vehicle_telemetry", "main"}
   functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
   clock = FakeClock()
-  namespace = {"time": clock, "threading": threading, "random": random, "Callable": Callable,
+  namespace = {"time": clock, "threading": threading, "random": random, "Callable": Callable, "math": math, "sys": sys,
                "NetworkType": SimpleNamespace(none=0), "messaging": SimpleNamespace(SubMaster=Mock(return_value=FakeSubMaster()))}
   exec(compile(ast.Module(body=functions, type_ignores=[]), str(ATHENA), "exec"), namespace)
   return namespace, clock
@@ -221,155 +223,231 @@ def test_shutdown_interrupts_network_retry_wait(retry_code):
   assert event.waits == [1.0]
 
 
-def main_environment(namespace, clock, connect, event, handle=None):
-  api = SimpleNamespace(get_token=Mock(side_effect=lambda: str(clock.wall)))
+
+class FakeProcess:
+  def __init__(self, *, alive=True, exitcode=0):
+    self.alive = alive
+    self.exitcode = exitcode
+    self.killed = False
+    self.joins = []
+
+  def is_alive(self):
+    return self.alive
+
+  def kill(self):
+    self.killed = True
+    self.alive = False
+
+  def join(self, timeout=None):
+    self.joins.append(timeout)
+
+
+def supervisor(namespace, clock, on_session, on_wait=None):
+  event = FakeEvent(clock, on_wait)
+  shared = [threading.Event() for _ in range(3)]
+  context = SimpleNamespace(Event=Mock(side_effect=shared))
+  sessions, workers = [], []
   params = Mock()
   params.get.return_value = "test-dongle"
-  namespace.update(register_ui_lock_methods=Mock(), set_core_affinity=Mock(), Params=Mock(return_value=params),
-                   UploadQueueCache=Mock(), upload_queue=Mock(), ATHENA_HOST="wss://test.invalid", Api=Mock(return_value=api),
-                   cloudlog=Mock(), create_connection=connect, WebSocketException=WebSocketFailure,
-                   cur_upload_items=Mock(), handle_long_poll=handle or (lambda ws, exit_event: event.set()))
-  return api, params
+  clip = Mock()
+
+  def fork(target, *args):
+    if target is namespace["run_session"]:
+      process = on_session(len(sessions), args, event)
+      sessions.append(process)
+    else:
+      process = FakeProcess()
+      if target is namespace["run_vehicle_telemetry"]:
+        # A graceful worker exits after the shared stop signal.
+        process.is_alive = lambda: not shared[1].is_set()
+      workers.append((target, args, process))
+    return process
+
+  namespace.update(register_ui_lock_methods=Mock(), set_core_affinity=Mock(), Params=lambda: params,
+                   ATHENA_HOST="wss://test.invalid", cloudlog=Mock(), fork=fork, video_clips=SimpleNamespace(worker=clip),
+                   get_route_source=Mock(return_value="192.0.2.1"), multiprocessing=SimpleNamespace(get_context=lambda _: context),
+                   backoff=Mock(return_value=31))
+  return event, shared, sessions, workers, params
 
 
-def run_main(namespace, event):
-  modules = {
-    "openpilot.system.vehicle_telemetry.collector": SimpleNamespace(start_workers=Mock()),
-    "openpilot.system.vehicle_telemetry.uploader": SimpleNamespace(connection_recovered=Mock()),
-  }
-  with patch.dict(sys.modules, modules):
-    namespace["main"](event)
-
-
-def test_main_refreshes_token_after_clock_step_preserving_retry_count_and_duration(retry_code):
+@pytest.mark.parametrize("wall_shift", [5.0, -5.0, 5_210_405.0])
+def test_supervisor_retries_after_startup_clock_correction(retry_code, wall_shift):
   namespace, clock = retry_code
-  event = FakeEvent(clock)
   attempts = []
 
-  def connect(*args, **kwargs):
-    attempts.append((clock.mono, kwargs["cookie"]))
-    if len(attempts) == 1:
-      clock.advance(2.0)
-      clock.wall += 5_210_405.0
-      raise WebSocketFailure("secret response body and cookie")
-    return Mock()
-
-  api, params = main_environment(namespace, clock, connect, event)
-  namespace["backoff"] = Mock(return_value=63)
-  run_main(namespace, event)
-
-  assert attempts == [(100.0, "jwt=1000.0"), (102.0, "jwt=5211407.0")]
-  assert api.get_token.call_count == 2
-  assert event.waits == []
-  assert [call.args[0] for call in namespace["backoff"].call_args_list] == [1, 0]
-  params.remove.assert_called_once_with("LastAthenaPingTime")
-  namespace["cloudlog"].event.assert_any_call("athenad.main.connected_ws", ws_uri="wss://test.invalid/ws/v2/test-dongle",
-                                             retries=1, duration=2.0)
-  namespace["cloudlog"].event.assert_any_call("athenad.main.connection_failed", error_type="WebSocketFailure", retries=1, http_status=401)
-  assert "secret" not in str(namespace["cloudlog"].mock_calls)
-
-
-def test_main_keeps_normal_backoff_after_first_connection(retry_code):
-  namespace, clock = retry_code
-  event = FakeEvent(clock)
-  attempts = []
-
-  def connect(*args, **kwargs):
-    attempts.append(clock.mono)
-    if len(attempts) == 2:
-      clock.wall += 100_000.0
-      raise WebSocketFailure("not logged")
-    return Mock()
-
-  def handle(ws, exit_event):
-    if len(attempts) == 3:
+  def session(index, args, event):
+    attempts.append((clock.mono, args[2]))
+    if index == 0:
+      clock.wall += wall_shift
+    else:
       event.set()
+    return FakeProcess(alive=False, exitcode=1)
 
-  main_environment(namespace, clock, connect, event, handle)
-  namespace["backoff"] = Mock(side_effect=lambda retries: 31 if retries else 0)
-  run_main(namespace, event)
-  assert attempts == [100.0, 100.0, 131.0]
-  assert event.waits == [1.0] * 31
-  assert [call.args[0] for call in namespace["backoff"].call_args_list] == [0, 1, 0]
+  event, _, _, workers, params = supervisor(namespace, clock, session)
+  namespace["main"](event)
+  assert [retry for _, retry in attempts] == [0, 1]
+  assert attempts[1][0] == pytest.approx(100.1)
+  assert len(workers) == 2  # clip and telemetry persist across connection attempts
+  params.remove.assert_called_once_with("LastAthenaPingTime")
 
 
-@pytest.mark.parametrize("reconnect", [False, True], ids=["startup", "reconnect"])
-@pytest.mark.parametrize("during_connect", [False, True], ids=["during_wait", "during_connect"])
-def test_main_network_change_retries_once_then_resumes_backoff(retry_code, reconnect, during_connect):
+def test_supervisor_preserves_backoff_after_first_connection(retry_code):
   namespace, clock = retry_code
-  sm = namespace["messaging"].SubMaster.return_value
-  sm.publish(1 if reconnect else 0)
   attempts = []
-  failed_attempt = 2 if reconnect else 1
 
-  def change_network():
-    sm.publish(4 if reconnect else 1)
+  def session(index, args, event):
+    attempts.append(clock.mono)
+    if index == 0:
+      args[3].set()  # successful connection occurred before the clock correction
+      clock.wall += 100_000
+    else:
+      event.set()
+    return FakeProcess(alive=False, exitcode=1)
+
+  event, _, _, _, _ = supervisor(namespace, clock, session)
+  namespace["main"](event)
+  assert attempts[1] - attempts[0] == pytest.approx(31.1, abs=0.11)
+
+
+def test_supervisor_network_change_replaces_only_session(retry_code):
+  namespace, clock = retry_code
+  route = ["192.0.2.1"]
+  attempts = []
 
   def on_wait(event):
-    if not during_connect and len(event.waits) == 3:
-      change_network()
+    if len(event.waits) == 3:
+      route[0] = "192.0.2.2"
 
-  event = FakeEvent(clock, on_wait)
+  def session(index, args, event):
+    attempts.append(args[2])
+    if index:
+      event.set()
+    return FakeProcess()
 
-  def connect(*args, **kwargs):
-    attempts.append(clock.mono)
-    if len(attempts) == failed_attempt:
-      if during_connect:
-        clock.advance(2.0)
-        change_network()
-      raise WebSocketFailure("network unavailable")
-    if len(attempts) == failed_attempt + 1:
-      raise WebSocketFailure("same network still unavailable")
-    return Mock()
+  event, shared, sessions, workers, _ = supervisor(namespace, clock, session, on_wait)
+  namespace["get_route_source"] = lambda: route[0]
+  namespace["main"](event)
+  assert attempts == [0, 0]
+  assert all(process.killed and process.joins for process in sessions)
+  assert len(workers) == 2
+  assert workers[1][1] == (shared[1], shared[2])
+  assert shared[1].is_set()
+  assert not workers[1][2].killed  # telemetry gets graceful shutdown before forced termination
 
-  def handle(ws, exit_event):
-    if len(attempts) > failed_attempt:
+
+def test_supervisor_shutdown_interrupts_failed_session_backoff(retry_code):
+  namespace, clock = retry_code
+
+  def on_wait(event):
+    if len(event.waits) == 4:
       event.set()
 
-  main_environment(namespace, clock, connect, event, handle)
-  namespace["backoff"] = Mock(side_effect=lambda retries: 31 if retries else 0)
-  run_main(namespace, event)
-
-  next_attempt = 102.0 if during_connect else 103.0
-  expected = [100.0, next_attempt, next_attempt + 31.0]
-  assert attempts == ([100.0] + expected if reconnect else expected)
-  assert event.waits == [1.0] * (31 if during_connect else 34)
-  retry_counts = [call.args[0] for call in namespace["backoff"].call_args_list]
-  assert retry_counts == ([0, 1, 2, 0] if reconnect else [1, 2, 0])
+  event, shared, sessions, workers, _ = supervisor(namespace, clock, lambda *_: FakeProcess(alive=False, exitcode=1), on_wait)
+  namespace["main"](event)
+  assert len(sessions) == 1
+  assert len(event.waits) == 4
+  assert shared[1].is_set()
+  assert all(process.joins for _, _, process in workers)
 
 
-def test_network_changes_do_not_interrupt_healthy_connection(retry_code):
+def test_supervisor_restarts_failed_telemetry_without_reconnecting(retry_code):
   namespace, clock = retry_code
-  sm = namespace["messaging"].SubMaster.return_value
-  sm.publish(1)
-  sm.update = Mock(wraps=sm.update)
-  event = FakeEvent(clock)
+
+  def on_wait(event):
+    if len(event.waits) == 1:
+      workers[1][2].is_alive = lambda: False
+    else:
+      event.set()
+
+  event, _, sessions, workers, _ = supervisor(namespace, clock, lambda *_: FakeProcess(), on_wait)
+  namespace["main"](event)
+  assert len(sessions) == 1
+  assert len(workers) == 3
+  assert workers[1][0] is workers[2][0] is namespace["run_vehicle_telemetry"]
+  assert workers[1][1] == workers[2][1]
+  assert workers[1][2].joins == [None]
+
+
+@pytest.mark.parametrize("status,expected", [(401, 401), ("private body", None), (True, None)])
+def test_session_failure_metadata_is_sanitized(retry_code, status, expected):
+  namespace, _ = retry_code
+  failure = WebSocketFailure("secret response body and cookie")
+  failure.status_code = status
+  namespace.update(die_with_parent=Mock(), cloudlog=Mock(), Api=lambda _: SimpleNamespace(get_token=lambda: "private-token"),
+                   create_connection=Mock(side_effect=failure), WebSocketException=WebSocketFailure)
+  with pytest.raises(SystemExit) as result:
+    namespace["run_session"]("wss://test.invalid/ws/v2/test-dongle", "test-dongle", 2)
+  assert result.value.code == 1
+  namespace["cloudlog"].event.assert_any_call("athenad.main.connection_failed", error_type="WebSocketFailure", retries=3, http_status=expected)
+  assert "secret" not in str(namespace["cloudlog"].mock_calls)
+  assert "private" not in str(namespace["cloudlog"].mock_calls)
+
+
+def test_session_refreshes_token_and_signals_shared_events_after_connection(retry_code):
+  namespace, clock = retry_code
+  event = threading.Event()
+  event.set()
+  connected, recovered = threading.Event(), threading.Event()
   connect = Mock(return_value=Mock())
-
-  def handle(ws, exit_event):
-    sm.publish(4)
-    clock.advance(63)
-    assert sm.update.call_count == 1
-    connect.assert_called_once()
-    event.set()
-
-  main_environment(namespace, clock, connect, event, handle)
-  run_main(namespace, event)
-  assert event.waits == []
-  assert sm.update.call_count == 1
+  namespace.update(die_with_parent=Mock(), cloudlog=Mock(), Api=lambda _: SimpleNamespace(get_token=lambda: str(clock.wall)),
+                   create_connection=connect, WebSocketException=WebSocketFailure, UploadQueueCache=Mock(), upload_queue=Mock(),
+                   HANDLER_THREADS=1, threading=SimpleNamespace(Event=lambda: event, Thread=Mock()))
+  for name in ("ws_manage", "ws_recv", "ws_send", "upload_handler", "log_handler", "stat_handler", "jsonrpc_handler"):
+    namespace[name] = Mock()
+  namespace["run_session"]("wss://test.invalid", "test", 0, connected, recovered)
+  clock.wall += 100_000
+  namespace["run_session"]("wss://test.invalid", "test", 1, connected, recovered)
+  assert [item.kwargs["cookie"] for item in connect.call_args_list] == ["jwt=1000.0", "jwt=101000.0"]
+  assert connected.is_set() and recovered.is_set()
 
 
-def test_failure_metadata_omits_noninteger_status(retry_code):
-  namespace, clock = retry_code
-  event = FakeEvent(clock)
-  failure = WebSocketFailure("private body")
-  failure.status_code = "private body"
+def test_telemetry_child_starts_threads_and_joins_them_after_stop(retry_code):
+  namespace, _ = retry_code
+  stopped, recovered = Mock(), Mock()
+  workers = [Mock(), Mock()]
+  start = Mock(return_value=workers)
+  namespace["die_with_parent"] = Mock()
+  with patch.dict(sys.modules, {"openpilot.system.vehicle_telemetry.collector": SimpleNamespace(start_workers=start)}):
+    namespace["run_vehicle_telemetry"](stopped, recovered)
+  start.assert_called_once_with(stopped, recovered)
+  stopped.wait.assert_called_once_with()
+  for worker in workers:
+    worker.join.assert_called_once_with(timeout=5)
 
-  def connect(*args, **kwargs):
-    event.set()
-    raise failure
 
-  main_environment(namespace, clock, connect, event)
-  run_main(namespace, event)
-  namespace["cloudlog"].event.assert_any_call("athenad.main.connection_failed", error_type="WebSocketFailure", retries=1, http_status=None)
-  assert "private body" not in str(namespace["cloudlog"].mock_calls)
+def test_session_reconnect_wakes_uploader_across_process_boundary(retry_code):
+  from openpilot.system.vehicle_telemetry import uploader
+
+  namespace, _ = retry_code
+  context = multiprocessing.get_context("fork")
+  connected, recovered = context.Event(), context.Event()
+  finished = threading.Event()
+  finished.set()
+  namespace.update(die_with_parent=Mock(), cloudlog=Mock(), Api=lambda _: SimpleNamespace(get_token=lambda: "token"),
+                   create_connection=Mock(), WebSocketException=WebSocketFailure, UploadQueueCache=Mock(), upload_queue=Mock(),
+                   HANDLER_THREADS=1, threading=SimpleNamespace(Event=lambda: finished, Thread=Mock()))
+  for name in ("ws_manage", "ws_recv", "ws_send", "upload_handler", "log_handler", "stat_handler", "jsonrpc_handler"):
+    namespace[name] = Mock()
+  process = context.Process(target=namespace["run_session"], args=("wss://test.invalid", "test", 0, connected, recovered))
+  process.start()
+  try:
+    assert connected.wait(3)
+    assert recovered.wait(3)
+    process.join(timeout=3)
+    assert process.exitcode == 0
+  finally:
+    if process.is_alive():
+      process.kill()
+      process.join()
+
+  stopped = threading.Event()
+  store, ordering, delivery = Mock(), Mock(), Mock()
+  delivery.step.side_effect = lambda: stopped.set() or True
+  with (patch.object(uploader, "Outbox", return_value=store), patch.object(uploader, "OrderingSync", return_value=ordering),
+        patch.object(uploader, "Uploader", return_value=delivery),
+        patch.dict(sys.modules, {"openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock())})):
+    uploader.upload_loop("unused.sqlite3", "boot", stopped, recovered)
+  assert not recovered.is_set()
+  store.db.execute.assert_called_once_with("UPDATE records SET retry_at=0,attempts=0 WHERE state='pending'")
+  ordering.reconnect.assert_called_once_with()
+  store.close.assert_called_once_with()

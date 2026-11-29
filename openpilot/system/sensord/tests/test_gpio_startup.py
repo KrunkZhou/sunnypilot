@@ -38,6 +38,7 @@ def sensord(monkeypatch):
   module.time = types.SimpleNamespace(time_ns=lambda: 2_000_000_000, monotonic_ns=lambda: 1_000_000_000)
   module.select = types.SimpleNamespace(poll=Mock(), POLLIN=1, POLLPRI=2)
   module.sudo_write = Mock()
+  module.get_irqs_for_action = Mock(return_value=['401', '402'])
   module.gpiochip_get_ro_value_fd = Mock(return_value=41)
   return module
 
@@ -124,6 +125,10 @@ def test_interrupt_worker_publishes_after_gpio_permission_recovery(sensord):
   sensord.interrupt_loop([(sensor, service, True) for service in services], event)
 
   sensord.messaging.PubMaster.assert_called_once_with(services)
+  sensord.get_irqs_for_action.assert_called_once_with('sensord')
+  assert [call.args for call in sensord.sudo_write.call_args_list] == [
+    ('2\n', '/proc/irq/401/smp_affinity_list'), ('2\n', '/proc/irq/402/smp_affinity_list'),
+  ]
   sent = sensord.messaging.PubMaster.return_value.send.call_args_list
   assert [call.args[0] for call in sent] == services
   for call in sent:

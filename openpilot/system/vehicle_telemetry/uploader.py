@@ -135,7 +135,7 @@ class Uploader:
     return bool(acknowledged)
 
 
-def upload_loop(path, boot, stopped: threading.Event):
+def upload_loop(path, boot, stopped: threading.Event, recovered=RECOVERED):
   from openpilot.common.swaglog import cloudlog
   while not stopped.is_set():
     store = None
@@ -144,8 +144,8 @@ def upload_loop(path, boot, stopped: threading.Event):
       uploader = Uploader(store)
       ordering = OrderingSync(store)
       while not stopped.is_set():
-        if RECOVERED.is_set():
-          RECOVERED.clear()
+        if recovered.is_set():
+          recovered.clear()
           store.db.execute("UPDATE records SET retry_at=0,attempts=0 WHERE state='pending'")
           uploader.failures = 0
           ordering.reconnect()

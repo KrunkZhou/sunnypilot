@@ -5,7 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from openpilot.cereal import messaging, custom
+from openpilot.cereal import messaging, custom, log
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
@@ -120,7 +120,7 @@ class LongitudinalPlannerSP:
     longitudinalPlanSP.events = self.events_sp.to_msg()
     self.navigation_speed.fill(longitudinalPlanSP.navigationSpeedControl,
                                baseline_source=self.baseline_source, baseline_target=self.baseline_v_target,
-                               cruise_selected=self.mpc.source == 'cruise')
+                               cruise_selected=self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise)
 
     # Smart Cruise Control
     smartCruiseControl = longitudinalPlanSP.smartCruiseControl

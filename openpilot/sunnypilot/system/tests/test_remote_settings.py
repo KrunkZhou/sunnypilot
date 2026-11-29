@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from openpilot.sunnypilot.system import remote_settings as remote
-from openpilot.system.athena.rpc import Dispatcher
+from openpilot.system.athena.tests.test_custom_rpc import load_custom_rpc
 
 
 class FakeParams:
@@ -343,9 +343,10 @@ class TestRemoteSettings(unittest.TestCase):
     service = remote.RemoteSettings(params, definition, lambda: {"brand": "toyota"}, lambda: remote.DeviceState(False, False))
     snapshot = service.snapshot()
     self.assertEqual(snapshot["version"], 1)
-    self.assertEqual(len(rows(snapshot)), 89)
+    self.assertEqual(len(rows(snapshot)), 88)
     self.assertIn("NavigationEnabled", rows(snapshot))
     self.assertNotIn("ExperimentalMode", rows(snapshot))
+    self.assertNotIn("AccelBoostSP", rows(snapshot))
     self.assertLess(len(json.dumps(snapshot, allow_nan=False)), 1024 * 1024)
     self.assertIn("models", {panel["id"] for panel in snapshot["panels"]})
     allowed = {"key", "title", "description", "section", "widget", "type", "value", "visible", "editable", "reason", "options",
@@ -362,14 +363,9 @@ class TestRemoteSettings(unittest.TestCase):
 
 class TestPortableAthenaRegistration(unittest.TestCase):
   def test_real_wrappers_register_without_importing_sunnylink(self):
-    source = Path(__file__).resolve().parents[3] / "system/athena/athenad.py"
-    tree = ast.parse(source.read_text())
     names = {"getDeviceSettings", "setDeviceSetting"}
-    wrappers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    dispatcher = Dispatcher()
-    namespace = {"dispatcher": dispatcher}
-    exec(compile(ast.Module(body=wrappers, type_ignores=[]), str(source), "exec"), namespace)
-    self.assertEqual(set(dispatcher), names)
+    namespace, _ = load_custom_rpc()
+    self.assertTrue(names <= set(namespace["dispatcher"]))
     with patch.object(remote, "get_device_settings", return_value={"version": 1}) as get_settings:
       self.assertEqual(namespace["getDeviceSettings"](), {"version": 1})
       get_settings.assert_called_once_with()
@@ -392,6 +388,7 @@ class TestPortableAthenaRegistration(unittest.TestCase):
 
     log = Mock()
     namespace = {"threading": threading, "dispatcher": {}, "partial": functools.partial, "startLocalProxy": Mock(),
+                 "COMMA_PROXY_URI": lambda _: False,
                  "recv_queue": SimpleNamespace(get=receive), "loads": json.loads, "is_call": lambda message: "method" in message,
                  "cloudlog": log, "send_queue_push": Mock(), "handle": Mock(return_value="{}"), "SEND_PRIORITY_HIGH": 0, "queue": queue}
     exec(compile(ast.Module(body=[handler], type_ignores=[]), str(source), "exec"), namespace)

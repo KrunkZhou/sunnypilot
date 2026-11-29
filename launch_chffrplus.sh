@@ -23,6 +23,9 @@ function agnos_init {
       "$DIR/openpilot/common/hardware/comma/updater" "$AGNOS_PY" "$MANIFEST"
     done
   fi
+
+  # Keep the cellular DNS policy in the single OS-managed modem service.
+  python3 "$DIR/openpilot/sunnypilot/system/modem_dns.py" --install || echo "Public cellular DNS override unavailable"
 }
 
 function launch {

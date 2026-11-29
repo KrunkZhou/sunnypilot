@@ -30,7 +30,7 @@ def _exercise(scenario):
   import time
   from unittest.mock import Mock, patch
 
-  import pyray as rl
+  import raylib_nb as rl
 
   state = ModuleType("openpilot.selfdrive.ui.ui_state")
   state.ui_state = SimpleNamespace(started=False, is_body=False, ignition=False, sm={"carState": SimpleNamespace(standstill=True)})

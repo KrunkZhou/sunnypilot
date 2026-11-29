@@ -114,13 +114,13 @@ class TestNavigationUI(unittest.TestCase):
         width = len(text) * size * .7
       return SimpleNamespace(x=width, y=size)
     self.measure = measure
-    self.rl = module('pyray', Rectangle=Rectangle, Color=lambda *value: value,
+    self.rl = module('raylib_nb', Rectangle=Rectangle, Color=lambda *value: value,
                      Vector2=lambda x, y: SimpleNamespace(x=x, y=y), WHITE=(255, 255, 255, 255),
                      draw_rectangle_rec=lambda rect, color: self.rectangles.append(rect),
                      draw_text_ex=lambda font, text, pos, size, spacing, color: self.drawn.append((text, pos, size)))
     self.gui = SimpleNamespace(font=lambda weight: str(FONT_PATH), push_widget=self.dialogs.append)
     dependencies = {
-      'pyray': self.rl,
+      'raylib_nb': self.rl,
       'openpilot.selfdrive.ui.ui_state': module('ui_state', ui_state=self.state),
       'openpilot.system.ui.lib.application': module('application', gui_app=self.gui, FontWeight=SimpleNamespace(MEDIUM='medium')),
       'openpilot.system.ui.lib.text_measure': module('text_measure', measure_text_cached=measure),
@@ -234,11 +234,12 @@ class TestNavigationUI(unittest.TestCase):
     self.messages.alive['modelDataV2SP'] = False
     self.assertIsNone(self.ui.navigation_turn_notice(self.messages))
 
-  def test_both_existing_alert_renderers_show_silent_notice_below_other_alerts(self):
+  def test_shared_alert_renderer_shows_silent_notice_below_other_alerts(self):
     self.hint.navigationTurnEvent, self.hint.navigationTurnEventMonoTime = 1, self.now
     self.messages.updated = {'selfdriveState': True}
     self.messages.recv_frame = {'selfdriveState': 20}
     self.state.started_frame = 1
+    self.state.received_since_started = lambda service: True
     class EnumValue(int):
       @property
       def raw(self):
@@ -249,16 +250,14 @@ class TestNavigationUI(unittest.TestCase):
     namespace = {'messaging': SimpleNamespace(SubMaster=object), 'Alert': SimpleNamespace,
                  'AlertSize': SimpleNamespace(small=1), 'AlertStatus': SimpleNamespace(normal=0),
                  'navigation_turn_notice': self.ui.navigation_turn_notice, 'ui_state': self.state}
-    for relative in ('selfdrive/ui/onroad/alert_renderer.py', 'selfdrive/ui/mici/onroad/alert_renderer.py'):
-      get_alert = method(OPENPILOT / relative, 'get_alert', namespace)
-      renderer = SimpleNamespace(_prev_alert=None)
-      self.alert.alertSize = EnumValue(0)
-      alert = get_alert(renderer, self.messages)
-      self.assertEqual((alert.text1, alert.size, alert.status), ('Turn left', 1, 0))
-      self.assertNotIn('audible', vars(alert))  # Visual-only; selfdriveState/audio service is untouched.
-      self.assertEqual(self.alert.alertText1, 'Take control')
-      self.alert.alertSize = EnumValue(1)
-      self.assertEqual(get_alert(renderer, self.messages).text1, 'Take control')
+    get_alert = method(OPENPILOT / 'selfdrive/ui/onroad/alert_renderer.py', 'get_alert', namespace)
+    self.alert.alertSize = EnumValue(0)
+    alert = get_alert(self.messages)
+    self.assertEqual((alert.text1, alert.size, alert.status), ('Turn left', 1, 0))
+    self.assertNotIn('audible', vars(alert))  # Visual-only; selfdriveState/audio service is untouched.
+    self.assertEqual(self.alert.alertText1, 'Take control')
+    self.alert.alertSize = EnumValue(1)
+    self.assertEqual(get_alert(self.messages).text1, 'Take control')
 
   def test_hud_preserves_existing_control_regions(self):
     for width, height in ((536, 240), (2160, 1080)):
@@ -396,12 +395,9 @@ class TestAutomaticWifiOperations(unittest.TestCase):
     self.assertIsNotNone(self.before)
     self.pending, self.calls = [], []
     source = OPENPILOT / 'system/ui/lib/wifi_manager.py'
-    def thread(*, target, daemon):
-      return SimpleNamespace(start=lambda: self.pending.append(target))
     namespace = {
       'read_network_revision': navigation_settings.read_network_revision,
       'record_network_action': navigation_settings.record_network_action,
-      'threading': SimpleNamespace(Thread=thread),
       'cloudlog': SimpleNamespace(warning=lambda *args: None),
       'new_method_call': lambda *args: args,
       'MessageType': SimpleNamespace(error='error'),
@@ -411,6 +407,7 @@ class TestAutomaticWifiOperations(unittest.TestCase):
     activate = method(source, 'activate_connection', namespace)
     tether = method(source, 'set_tethering_active', namespace)
     self.manager = type('ActualNetworkOperations', (), {'activate_connection': activate, 'set_tethering_active': tether})()
+    self.manager._requests = SimpleNamespace(put=self.pending.append)
     self.manager._connections, self.manager._wifi_device = {'weedle-test': '/saved/ap'}, '/device/wlan0'
     self.manager._tethering_ssid, self.manager._nm, self.manager._ipv4_forward = 'weedle-test', '/nm', True
     self.manager._set_connecting = lambda ssid: self.calls.append(('connecting', ssid))

@@ -64,7 +64,7 @@ class TestTeslaStalkTimeout(unittest.TestCase):
     self.assert_cruise_disabled()
     alerts = self.selfdrive.events.create_alerts(self.selfdrive.state_machine.current_alert_types)
     warning = next(alert for alert in alerts if alert.event_type == ET.WARNING)
-    self.assertEqual(warning.audible_alert, log.SelfdriveState.AudibleAlert.warningImmediate)
+    self.assertEqual(warning.audible_alert, log.SelfdriveState.AudibleAlert.warningImmediateSystem)
     self.assertEqual(warning.alert_text_1, "Manual Speed Control Required")
 
   def test_timeout_blocks_simultaneous_enable(self):
@@ -183,6 +183,6 @@ class TestTeslaStalkTimeout(unittest.TestCase):
     self.assertIn(ET.NO_ENTRY, alerts)
     self.assertIn(ET.PERMANENT, alerts)
     immediate = alerts[ET.IMMEDIATE_DISABLE]
-    self.assertEqual(immediate.audible_alert, log.SelfdriveState.AudibleAlert.warningImmediate)
+    self.assertEqual(immediate.audible_alert, log.SelfdriveState.AudibleAlert.warningImmediateSystem)
     self.assertEqual(immediate.alert_status, log.SelfdriveState.AlertStatus.critical)
     self.assertEqual(immediate.alert_text_1, "TAKE CONTROL IMMEDIATELY")

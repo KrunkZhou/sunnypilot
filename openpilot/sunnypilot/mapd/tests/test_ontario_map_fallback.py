@@ -36,17 +36,16 @@ def _exercise(scenario: str, temporary_root: Path) -> None:
 
   class FakeSubMaster:
     def __init__(self, _services):
-      self.location = SimpleNamespace(
-        status="valid", gpsOK=True,
-        positionGeodetic=SimpleNamespace(valid=True, value=[43.0, -79.0, 0.0]),
-        calibratedOrientationNED=SimpleNamespace(valid=True, value=[0.0, 0.0, 0.0]),
-      )
-      self.alive = {"liveLocationKalman": True}
-      self.valid = {"liveLocationKalman": True}
-      # Match the clock used by C++ MessageBuilder::initEvent().
-      self.logMonoTime = {"liveLocationKalman": time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))}
+      assert _services == ['gpsLocationSP']
+      self.location = SimpleNamespace(hasFix=True, gpsOK=True, fused=True, latitude=43.0, longitude=-79.0, bearingDeg=0.0)
+
+      self.alive = {"gpsLocationSP": True}
+      self.valid = {"gpsLocationSP": True}
+      # Match Python gps_fuser messaging.new_message().
+      self.logMonoTime = {"gpsLocationSP": time.monotonic_ns()}
 
     def __getitem__(self, _service):
+      assert _service == 'gpsLocationSP'
       return self.location
 
     def update(self, _timeout):
@@ -124,17 +123,12 @@ def _exercise(scenario: str, temporary_root: Path) -> None:
         assert not message.speedLimitValid
 
     elif scenario == "location_validity":
-      for invalid in ("alive", "valid", "status", "position", "orientation", "gps"):
+      for invalid in ("alive", "valid", "hasFix", "fused", "gpsOK"):
         item = OsmMapData(FakeDatabase())
         if invalid in ("alive", "valid"):
-          getattr(item.sm, invalid)["liveLocationKalman"] = False
-        elif invalid == "status":
-          item.sm.location.status = "invalid"
-        elif invalid == "gps":
-          item.sm.location.gpsOK = False
+          getattr(item.sm, invalid)["gpsLocationSP"] = False
         else:
-          field = "positionGeodetic" if invalid == "position" else "calibratedOrientationNED"
-          getattr(item.sm.location, field).valid = False
+          setattr(item.sm.location, invalid, False)
         item.tick()
         assert item.speed_limit_database.calls == []
         assert item.pm.messages[-1].liveMapDataSP.speedLimit == 0.0
@@ -144,7 +138,7 @@ def _exercise(scenario: str, temporary_root: Path) -> None:
       assert map_data.pm.messages[-1].liveMapDataSP.speedLimit == database.speed
       assert len(database.calls) == 1
       old_position = map_data.last_position
-      map_data.sm.location.positionGeodetic.valid = False
+      map_data.sm.location.hasFix = False
       map_data.tick()
       assert map_data.last_position is old_position
       assert map_data.pm.messages[-1].liveMapDataSP.speedLimit == 0.0
@@ -190,9 +184,9 @@ def _exercise(scenario: str, temporary_root: Path) -> None:
 
     elif scenario == "source_age":
       # A newly received envelope must not revive an old location sample.
-      fresh_time = map_data.sm.logMonoTime["liveLocationKalman"]
+      fresh_time = map_data.sm.logMonoTime["gpsLocationSP"]
       for timestamp in (0, fresh_time - 5_000_000_000, fresh_time + 5_000_000_000):
-        map_data.sm.logMonoTime["liveLocationKalman"] = timestamp
+        map_data.sm.logMonoTime["gpsLocationSP"] = timestamp
         map_data.tick()
         assert map_data.pm.messages[-1].liveMapDataSP.speedLimit == 0.0
       assert database.calls == []
@@ -206,12 +200,12 @@ def _exercise(scenario: str, temporary_root: Path) -> None:
 
     elif scenario == "suspend_clock":
       # Suspend advances BOOTTIME while MONOTONIC stands still; fresh fixes remain usable.
-      map_data.sm.logMonoTime["liveLocationKalman"] = 199_900_000_000
+      map_data.sm.logMonoTime["gpsLocationSP"] = 99_900_000_000
       with (patch.object(time, "CLOCK_BOOTTIME", 123, create=True),
             patch.object(time, "clock_gettime", return_value=200.0) as read_clock,
             patch.object(time, "monotonic", return_value=100.0)):
         assert map_data.get_current_speed_limit() == database.speed
-        read_clock.assert_called_once_with(123)
+        read_clock.assert_not_called()
     else:
       raise AssertionError(scenario)
 
