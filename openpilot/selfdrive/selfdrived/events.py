@@ -745,7 +745,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.WARNING: Alert(
       "Manual Speed Control Required", "Right Stalk Communication Lost",
       AlertStatus.userPrompt, AlertSize.mid,
-      Priority.HIGH, VisualAlert.none, AudibleAlert.warningImmediate, 0.1),
+      Priority.HIGH, VisualAlert.none, AudibleAlert.warningImmediateSystem, 0.1),
     ET.PERMANENT: NormalPermanentAlert("Right Stalk Communication Lost"),
     ET.NO_ENTRY: NoEntryAlert("Right Stalk Communication Lost"),
   },

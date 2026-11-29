@@ -1,26 +1,18 @@
 """Exercise the navigation RPCs without compiled device dependencies."""
-import ast
 import json
-from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
-from openpilot.system.athena.rpc import Dispatcher, handle
+from openpilot.system.athena.rpc import handle
+from openpilot.system.athena.tests.test_custom_rpc import load_custom_rpc
 
 
 @pytest.fixture
 def navigation_rpc():
-  source = Path(__file__).resolve().parents[1] / "athenad.py"
-  methods = [node for node in ast.parse(source.read_text()).body
-             if isinstance(node, ast.FunctionDef) and node.name in ("setNavDestination", "clearNavDestination")]
-  dispatcher = Dispatcher()
-  params = Mock()
-  namespace = {"dispatcher": dispatcher, "Params": lambda: params}
-  exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), namespace)
+  namespace, params = load_custom_rpc()
 
   def call(method, arguments=None):
-    return json.loads(handle({"jsonrpc": "2.0", "id": 1, "method": method, "params": arguments}, dispatcher))
+    return json.loads(handle({"jsonrpc": "2.0", "id": 1, "method": method, "params": arguments}, namespace["dispatcher"]))
 
   return call, params
 
@@ -37,11 +29,11 @@ def test_set_destination_accepts_current_and_legacy_clients(navigation_rpc, meta
   params.put.assert_called_once_with("NavDestination", expected, block=True)
 
 
-@pytest.mark.parametrize("latitude,longitude", [(91, 0), (0, -181), (float("nan"), 0), (0, float("inf"))])
+@pytest.mark.parametrize("latitude,longitude", [(91, 0), (0, -181), (float("nan"), 0), (0, float("inf")), (True, 0), ("43", 0)])
 def test_invalid_legacy_destination_does_not_overwrite_route(navigation_rpc, latitude, longitude):
   call, params = navigation_rpc
   response = call("setNavDestination", {"latitude": latitude, "longitude": longitude, "place_name": "Home", "place_details": "Toronto"})
-  assert response["result"] == {"success": 0, "error": "Invalid destination coordinates"}
+  assert response["error"]["code"] == -32602
   params.put.assert_not_called()
 
 

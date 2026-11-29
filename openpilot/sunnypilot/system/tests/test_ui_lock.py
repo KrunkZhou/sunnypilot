@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from openpilot.sunnypilot.system import ui_lock
-from openpilot.system.athena.rpc import Dispatcher, handle
+from openpilot.system.athena.rpc import Dispatcher, either, handle, one_of
 
 
 COMMAND_ID = "c350560e-1b15-4f5e-b3dc-d60bba84dc8b"
@@ -85,7 +85,7 @@ class TestUiLockStore(unittest.TestCase):
     applied = self.lock()
     self.store.verify_pin(PIN, applied["snapshot"]["revision"])
     command = {"sequence": "1", "command_id": COMMAND_ID, "action": "lock", "message": "Return to owner", "salt": SALT, "verifier": VERIFIER}
-    code = ("import json, sys; from openpilot.sunnypilot.system.ui_lock import UiLockStore; "
+    code = ("import json, sys; from openpilot.sunnypilot.system.ui_lock import UiLockStore; " +
             "print(json.dumps(UiLockStore(sys.argv[1]).apply(**json.loads(sys.argv[2]))))")
     process = subprocess.run([sys.executable, "-c", code, str(self.root), json.dumps(command)], cwd=ROOT, capture_output=True, text=True, check=True)
     restarted = json.loads(process.stdout)
@@ -228,7 +228,7 @@ class TestUiLockAthenaBoundary(unittest.TestCase):
     self.assertEqual(len(wrappers), 3)
     self.assertTrue(all(not node.decorator_list for node in wrappers))
     dispatcher = Dispatcher()
-    namespace = {"dispatcher": dispatcher}
+    namespace = {"dispatcher": dispatcher, "either": either, "one_of": one_of}
     exec(compile(ast.Module(body=wrappers, type_ignores=[]), str(ATHENA), "exec"), namespace)
     self.assertEqual(dispatcher, {})
     namespace["register_ui_lock_methods"]()
@@ -251,7 +251,7 @@ class TestUiLockAthenaBoundary(unittest.TestCase):
         end = threading.Event()
         pending = [json.dumps({"method": method, "params": {"message": "private message", "salt": SALT, "verifier": VERIFIER}, "id": 1})]
 
-        def receive(**kwargs):
+        def receive(pending=pending, end=end, **kwargs):
           if pending:
             return pending.pop()
           end.set()
@@ -259,6 +259,7 @@ class TestUiLockAthenaBoundary(unittest.TestCase):
 
         log = Mock()
         namespace = {"threading": threading, "dispatcher": {}, "partial": functools.partial, "startLocalProxy": Mock(),
+                     "COMMA_PROXY_URI": lambda _: False,
                      "recv_queue": SimpleNamespace(get=receive), "loads": json.loads, "is_call": lambda message: "method" in message,
                      "cloudlog": log, "send_queue_push": Mock(), "handle": handle, "SEND_PRIORITY_HIGH": 0, "queue": queue}
         exec(compile(ast.Module(body=[handler], type_ignores=[]), str(ATHENA), "exec"), namespace)

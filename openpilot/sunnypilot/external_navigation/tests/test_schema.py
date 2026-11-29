@@ -1,3 +1,4 @@
+import ast
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,58 @@ from openpilot.sunnypilot.external_navigation.protocol import Receiver
 
 @unittest.skipUnless(importlib.util.find_spec('capnp'), 'pycapnp is required for schema serialization')
 class SchemaTests(unittest.TestCase):
+  def test_published_navigation_cruise_selection_uses_schema_enum(self):
+    import capnp
+    from openpilot.sunnypilot.external_navigation.speed_adapter import ExternalNavigationSpeed
+    from openpilot.sunnypilot.external_navigation.speed_control import NavigationSpeedDecision
+
+    root = Path(__file__).resolve().parents[4]
+    schema = capnp.load(str(root / 'openpilot/cereal/log.capnp'), imports=[str(root / 'opendbc_repo/opendbc/car')])
+    source = root / 'openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py'
+    planner = next(node for node in ast.parse(source.read_text()).body
+                   if isinstance(node, ast.ClassDef) and node.name == 'LongitudinalPlannerSP')
+    publish_method = next(node for node in planner.body
+                          if isinstance(node, ast.FunctionDef) and node.name == 'publish_longitudinal_plan_sp')
+
+    def new_message(name):
+      message = schema.Event.new_message()
+      message.init(name)
+      return message
+
+    # Run the production method without importing native MPC or opening IPC sockets.
+    module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0),
+                              publish_method], type_ignores=[])
+    namespace = {'messaging': SimpleNamespace(new_message=new_message), 'log': schema}
+    exec(compile(ast.fix_missing_locations(module), str(source), 'exec'), namespace)
+    publish_plan = namespace['publish_longitudinal_plan_sp']
+    adapter = ExternalNavigationSpeed(SimpleNamespace(openpilotLongitudinalControl=True))
+    adapter.enabled = True
+    curve = SimpleNamespace(state=0, output_v_target=25., output_a_target=0., current_lat_acc=0.,
+                            max_pred_lat_acc=0., is_enabled=False, is_active=False)
+    subject = SimpleNamespace(
+      source='externalNavigation', output_v_target=8., output_a_target=0., events_sp=SimpleNamespace(to_msg=list),
+      navigation_speed=adapter, baseline_source='cruise', baseline_v_target=25., mpc=SimpleNamespace(source=None),
+      scc=SimpleNamespace(vision=curve, map=curve), sla=curve,
+      resolver=SimpleNamespace(speed_limit=0., speed_limit_last=0., speed_limit_final=0., speed_limit_final_last=0.,
+                               speed_limit_valid=False, speed_limit_last_valid=False, speed_limit_offset=0., distance=0., source=0),
+      e2e_alerts_helper=SimpleNamespace(green_light_alert=False, lead_depart_alert=False),
+    )
+    sm = SimpleNamespace(all_checks=lambda service_list: True)
+    output = []
+    pm = SimpleNamespace(send=lambda name, message: output.append((name, message.to_bytes())))
+    sources = schema.LongitudinalPlan.LongitudinalPlanSource
+    for source_name, cap, selected in (('cruise', 8., True), ('lead0', 8., False), ('e2e', 8., False), ('cruise', None, False)):
+      with self.subTest(source=source_name, cap=cap):
+        subject.mpc.source = getattr(sources, source_name)
+        adapter.decision = NavigationSpeedDecision(speed_cap=cap, raw_cap=cap)
+        publish_plan(subject, sm, pm)
+        self.assertEqual(output[-1][0], 'longitudinalPlanSP')
+        with schema.Event.from_bytes(output[-1][1]) as message:
+          diag = message.longitudinalPlanSP.navigationSpeedControl
+          self.assertTrue(message.valid)
+          self.assertEqual(diag.speedSelected, cap is not None)
+          self.assertEqual(diag.cruiseCandidateSelected, selected)
+
   def test_navigation_status_diagnostics_after_long_uptime(self):
     import capnp
     from openpilot.sunnypilot.external_navigation.tests.test_speed_adapter import NavigationSpeedAdapterTests
@@ -105,8 +158,11 @@ class SchemaTests(unittest.TestCase):
     root = Path(__file__).resolve().parents[4]
     schema = capnp.load(str(root / 'openpilot/cereal/log.capnp'), imports=[str(root / 'opendbc_repo/opendbc/car')])
     field = schema.Event.schema.fields['externalNavigationSP'].proto
-    self.assertEqual(field.ordinal.explicit, 136)
-    self.assertEqual(schema.Event.schema.fields['externalNavigationSP'].schema.node.id, 0xcb9fd56c7057593a)
+    self.assertEqual(field.ordinal.explicit, 137)
+    self.assertEqual(schema.Event.schema.fields['externalNavigationSP'].schema.node.id, 0xc2243c65e0340384)
+    gps = schema.Event.schema.fields['gpsLocationSP']
+    self.assertEqual(gps.proto.ordinal.explicit, 136)
+    self.assertEqual(gps.schema.node.id, 0xcb9fd56c7057593a)
     def new_message(name):
       message = schema.Event.new_message()
       message.init(name)

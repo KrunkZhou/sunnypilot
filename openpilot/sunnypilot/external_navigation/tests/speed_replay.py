@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
 from openpilot.sunnypilot.external_navigation.speed_control import NavigationSpeedController, NavigationSpeedSample
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -36,7 +37,7 @@ def load_cruise_policy():
   limits = {target.id: ast.literal_eval(node.value)
             for node in ast.parse(limits_source.read_text()).body if isinstance(node, ast.Assign)
             for target in node.targets if isinstance(target, ast.Name) and target.id in ('ACCEL_MIN', 'ACCEL_MAX')}
-  namespace = {'np': np, **limits}
+  namespace = {'np': np, 'smooth_value': smooth_value, **limits}
   exec(compile(ast.Module(body=statements, type_ignores=[]), str(source), 'exec'), namespace)
   if not (constants | functions).issubset(namespace):
     raise RuntimeError('cruise policy source shape changed; update the replay extractor')
@@ -92,7 +93,7 @@ def simulate_approach(initial_kph, *, period=.25, late_distance=None):
                                  longitudinal_active=True, driver_override=False,
                                  v_ego=speed, baseline_target=cruise)
     target = cruise if decision.speed_cap is None else min(cruise, decision.speed_cap)
-    acceleration = policy['get_cruise_accel'](target, speed, acceleration, DT)
+    acceleration = policy['get_cruise_accel'](target, speed, acceleration, acceleration, DT)
     rows.append(ReplayRow(now, distance, speed, acceleration, decision.speed_cap, decision.raw_cap, decision.reason))
     if distance <= 0:
       break

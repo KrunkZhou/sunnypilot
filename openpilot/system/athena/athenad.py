@@ -29,6 +29,7 @@ from functools import partial, total_ordering
 from queue import Queue
 from typing import cast
 from collections.abc import Callable, Iterable
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter, DEFAULT_POOLBLOCK
@@ -94,6 +95,20 @@ UPLOAD_ID = regex(r'[0-9a-f]{40}')
 CLIP_FILENAME = regex(r'[\w\-][\w\-.]*')
 UPLOAD_FILE = struct({"fn": regex(DATA_PATH), "url": UPLOAD_URL, "headers": UPLOAD_HEADERS},
                      {"allow_cellular": boolean, "priority": integer(0, DEFAULT_UPLOAD_PRIORITY)})
+SETTING_VALUE = either(boolean, number(-(2**53 - 1), 2**53 - 1), regex(r'[\s\S]{0,4096}'))
+MODEL_REF = regex(r'[^;]{1,512}')
+MODEL_COMMAND = struct({}, {
+  "source": one_of("qcom", "chestnut"), "ref": MODEL_REF,
+  "expected_ref": either(one_of(None), MODEL_REF), "expected_operation_id": either(one_of(None), MODEL_REF),
+  "operation_id": MODEL_REF, "enabled": boolean, "expected_membership": boolean, "confirmed": boolean,
+})
+MAP_REGION = either(one_of(None), regex(r'[\s\S]{1,128}'))
+MAP_COMMAND = struct({}, {
+  "expected_selection": struct({"country": MAP_REGION, "state": MAP_REGION}),
+  "expected_operation_id": either(one_of(None), regex(r'[\s\S]{1,128}')),
+  "country": MAP_REGION, "state": MAP_REGION, "country_title": regex(r'[\s\S]{1,256}'),
+  "state_title": either(one_of(None), regex(r'[\s\S]{1,256}')), "confirmed": boolean,
+})
 
 
 class UploadTOSAdapter(HTTPAdapter):
@@ -220,19 +235,26 @@ def fork(target: Callable, *args) -> multiprocessing.process.BaseProcess:
   return process
 
 
-def run_session(ws_uri: str, dongle_id: str, retries: int) -> None:
+def run_session(ws_uri: str, dongle_id: str, retries: int, connected=None, telemetry_recovered=None) -> None:
   # each connection gets a fresh process. killing it, like on a network change, drops all of its sockets and threads at once
   die_with_parent()
   start = time.monotonic()
   cloudlog.event("athenad.main.connecting_ws", ws_uri=ws_uri, retries=retries)
   try:
     ws = create_connection(ws_uri, cookie="jwt=" + Api(dongle_id).get_token(), enable_multithread=True, timeout=30.0)
-  except (ConnectionError, TimeoutError, WebSocketException):
+  except (ConnectionError, TimeoutError, WebSocketException) as error:
+    http_status = getattr(error, "status_code", None)
+    cloudlog.event("athenad.main.connection_failed", error_type=type(error).__name__, retries=retries + 1,
+                   http_status=http_status if type(http_status) is int else None)
     sys.exit(1)
   except Exception:
     cloudlog.exception("athenad.main.exception")
     sys.exit(1)
   cloudlog.event("athenad.main.connected_ws", ws_uri=ws_uri, retries=retries, duration=time.monotonic() - start)
+  if connected is not None:
+    connected.set()
+  if telemetry_recovered is not None:
+    telemetry_recovered.set()
   UploadQueueCache.initialize(upload_queue)
 
   end_event = threading.Event()
@@ -258,6 +280,24 @@ def run_session(ws_uri: str, dongle_id: str, retries: int) -> None:
 
 
 COMMA_PROXY_URI = regex(r'wss://ssh\.comma\.ai(:(443|8443))?/[0-9a-f]{16}')
+
+
+def primary_proxy_uri(uri) -> bool:
+  if COMMA_PROXY_URI(uri):
+    return True
+  if not isinstance(uri, str):
+    return False
+  try:
+    configured, target = urlsplit(ATHENA_HOST), urlsplit(uri)
+    if (configured.scheme not in ("ws", "wss") or not configured.hostname or
+        (target.scheme, target.netloc) != (configured.scheme, configured.netloc) or
+        target.username is not None or target.query or target.fragment):
+      return False
+    prefix = re.escape(configured.path.rstrip("/") + "/ws/v2/")
+    match = re.fullmatch(prefix + r'([0-9a-f]{16})/ssh/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', target.path)
+    return match is not None and match[1] == Params().get("DongleId")
+  except ValueError:
+    return False
 
 
 def jsonrpc_handler(end_event: threading.Event, localProxyHandler = None, proxy_uri_validator = COMMA_PROXY_URI) -> None:
@@ -446,11 +486,15 @@ def applyDeviceUiLock(sequence: str, command_id: str, action: str, message: str 
 
 def register_ui_lock_methods() -> None:
   # Sunnylink imports this module; register these commands only in primary Athena.
+  from openpilot.sunnypilot.system.ui_lock import _sequence, _command_id, _message, _hex
   dispatcher.add_method(getDeviceUiLock)
-  dispatcher.add_method(applyDeviceUiLock)
+  dispatcher.add_method(applyDeviceUiLock, sequence=_sequence, command_id=_command_id, action=one_of("lock", "unlock"),
+                        message=_message, salt=either(one_of(""), lambda value: _hex(value, 16)),
+                        verifier=either(one_of(""), lambda value: _hex(value, 32)))
 
 
-@dispatcher.add_method
+@dispatcher.add_method(key=regex(r'[A-Za-z0-9_]{1,128}'), value=SETTING_VALUE,
+                       expected_value=either(one_of(None), SETTING_VALUE), confirmed=boolean)
 def setDeviceSetting(key: str, value, expected_value, confirmed: bool = False) -> dict:
   from openpilot.sunnypilot.system.remote_settings import set_device_setting
   return set_device_setting(key, value, expected_value, confirmed)
@@ -462,7 +506,7 @@ def getDeviceModels() -> dict:
   return get_device_models()
 
 
-@dispatcher.add_method
+@dispatcher.add_method(action=one_of("select", "reset", "cancel", "refresh", "clear_cache", "set_favorite"), kwargs=MODEL_COMMAND)
 def manageDeviceModels(action: str, **kwargs) -> dict:
   from openpilot.sunnypilot.system.remote_models import manage_device_models
   return manage_device_models(action, **kwargs)
@@ -474,7 +518,7 @@ def getDeviceMaps() -> dict:
   return get_device_maps()
 
 
-@dispatcher.add_method
+@dispatcher.add_method(action=one_of("download", "check_updates", "delete"), kwargs=MAP_COMMAND)
 def manageDeviceMaps(action: str, **kwargs) -> dict:
   from openpilot.sunnypilot.system.remote_maps import manage_device_maps
   return manage_device_maps(action, **kwargs)
@@ -830,7 +874,9 @@ def cancelUpload(upload_id: str | list[str]) -> dict[str, int | str]:
   UploadQueueCache.cache(upload_queue)
   return {"success": 1}
 
-@dispatcher.add_method
+@dispatcher.add_method(latitude=number(-90, 90), longitude=number(-180, 180),
+                       place_name=either(one_of(None), regex(r'[\s\S]{0,4096}')),
+                       place_details=either(one_of(None), regex(r'[\s\S]{0,4096}')))
 def setNavDestination(latitude: float, longitude: float, place_name: str | None = None,
                       place_details: str | None = None) -> dict[str, int | str]:
   if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
@@ -866,7 +912,7 @@ def setRouteViewed(route: str) -> dict[str, int | str]:
   return {"success": 1}
 
 
-@dispatcher.add_method(remote_ws_uri=COMMA_PROXY_URI, local_port=one_of(8022, *LOCAL_PORT_WHITELIST))
+@dispatcher.add_method(remote_ws_uri=primary_proxy_uri, local_port=one_of(8022, *LOCAL_PORT_WHITELIST))
 def startLocalProxy(remote_ws_uri: str, local_port: int) -> dict[str, int]:
   cloudlog.debug("athena.startLocalProxy.starting")
   dongle_id = Params().get("DongleId")
@@ -1314,6 +1360,15 @@ def wait_for_retry(delay: float, exit_event: threading.Event, clock_offset: floa
     exit_event.wait(min(remaining, 1.0))
 
 
+def run_vehicle_telemetry(stopped, recovered) -> None:
+  die_with_parent()
+  from openpilot.system.vehicle_telemetry.collector import start_workers
+  workers = start_workers(stopped, recovered)
+  stopped.wait()
+  for worker in workers:
+    worker.join(timeout=5)
+
+
 def main(exit_event: threading.Event | None = None):
   register_ui_lock_methods()
   exit_event = exit_event or threading.Event()
@@ -1324,35 +1379,57 @@ def main(exit_event: threading.Event | None = None):
 
   params = Params()
   dongle_id = params.get("DongleId")
-  ws_uri = ATHENA_HOST + "/ws/v2/" + dongle_id
+  ws_uri = ATHENA_HOST.rstrip("/") + "/ws/v2/" + dongle_id
 
   # this process only supervises, it has no threads so forking is safe
-  session = route_source = None
+  context = multiprocessing.get_context("fork")
+  connected, telemetry_stop, telemetry_recovered = (context.Event() for _ in range(3))
+  session = route_source = clip_worker = telemetry_worker = None
   conn_retries = 0
-  clip_worker = fork(video_clips.worker)
+  network_monitor = RetryNetworkMonitor()
   try:
+    clip_worker = fork(video_clips.worker)
+    telemetry_worker = fork(run_vehicle_telemetry, telemetry_stop, telemetry_recovered)
     while not exit_event.is_set():
       if (new_source := get_route_source()) != route_source:
         route_source, conn_retries = new_source, 0  # a new network starts over without backoff
+      network_monitor.changed()  # consume the connection's initial state before waiting for changes
+      clock_offset = time.time() - time.monotonic()  # noqa: TID251
 
-      session, started = fork(run_session, ws_uri, dongle_id, conn_retries), time.monotonic()
+      session, started = fork(run_session, ws_uri, dongle_id, conn_retries, connected, telemetry_recovered), time.monotonic()
       retry_at = math.inf
       # back off once the session ends, but reconnect right away when the network changes
       while time.monotonic() < retry_at and get_route_source() == route_source and not exit_event.wait(0.1):
         if not clip_worker.is_alive():
+          clip_worker.join()
           clip_worker = fork(video_clips.worker)
+        if not telemetry_worker.is_alive():
+          telemetry_worker.join()
+          telemetry_worker = fork(run_vehicle_telemetry, telemetry_stop, telemetry_recovered)
         if retry_at == math.inf and not session.is_alive():
           # a connection that ends right away, like the server closing it, still backs off
           conn_retries = 0 if session.exitcode == 0 and time.monotonic() - started > 10 else conn_retries + 1
           if conn_retries:
             params.remove("LastAthenaPingTime")
           retry_at = time.monotonic() + backoff(conn_retries)
-      session.kill()
+        if retry_at != math.inf and (network_monitor.changed() or
+            (not connected.is_set() and abs(time.time() - time.monotonic() - clock_offset) >= 5.0)):  # noqa: TID251
+          break
+      if session.is_alive():
+        session.kill()
       session.join()
   finally:
+    telemetry_stop.set()
     for process in (session, clip_worker):
       if process is not None:
-        process.kill()
+        if process.is_alive():
+          process.kill()
+        process.join()
+    if telemetry_worker is not None:
+      telemetry_worker.join(timeout=5)
+      if telemetry_worker.is_alive():
+        telemetry_worker.kill()
+        telemetry_worker.join()
 
 
 

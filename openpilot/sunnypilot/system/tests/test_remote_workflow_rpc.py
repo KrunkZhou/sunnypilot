@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from openpilot.sunnypilot.system import remote_maps, remote_models
-from openpilot.system.athena.rpc import Dispatcher
+from openpilot.system.athena.tests.test_custom_rpc import load_custom_rpc
 
 
 SOURCE = Path(__file__).resolve().parents[3] / "system/athena/athenad.py"
@@ -19,12 +19,8 @@ METHODS = {"getDeviceModels", "manageDeviceModels", "getDeviceMaps", "manageDevi
 
 class TestWorkflowRPC(unittest.TestCase):
   def test_lazy_wrappers_register_and_forward_exact_fields(self):
-    tree = ast.parse(SOURCE.read_text())
-    wrappers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in METHODS]
-    dispatcher = Dispatcher()
-    namespace = {"dispatcher": dispatcher}
-    exec(compile(ast.Module(body=wrappers, type_ignores=[]), str(SOURCE), "exec"), namespace)
-    self.assertEqual(set(dispatcher), METHODS)
+    namespace, _ = load_custom_rpc()
+    self.assertTrue(METHODS <= set(namespace["dispatcher"]))
     for module, suffix in ((remote_models, "Models"), (remote_maps, "Maps")):
       with self.subTest(suffix=suffix), patch.object(module, f"get_device_{suffix.lower()}", return_value={"version": 1}) as read:
         self.assertEqual(namespace[f"getDevice{suffix}"](), {"version": 1})
@@ -49,6 +45,7 @@ class TestWorkflowRPC(unittest.TestCase):
 
         log = Mock()
         namespace = {"threading": threading, "dispatcher": {}, "partial": functools.partial, "startLocalProxy": Mock(),
+                     "COMMA_PROXY_URI": lambda _: False,
                      "recv_queue": SimpleNamespace(get=receive), "loads": json.loads, "is_call": lambda message: "method" in message,
                      "cloudlog": log, "send_queue_push": Mock(), "handle": Mock(return_value="{}"), "SEND_PRIORITY_HIGH": 0, "queue": queue}
         exec(compile(ast.Module(body=[handler], type_ignores=[]), str(SOURCE), "exec"), namespace)

@@ -32,7 +32,7 @@ def _exercise_scenario(scenario: str, temporary_root: Path) -> None:
   os.environ["SENTRY_ROOT"] = str(temporary_root / "sentry")
   os.environ["PARAMS_ROOT"] = str(temporary_root / "legacy_params")
 
-  import pyray as rl
+  import raylib_nb as rl
 
   ui_state_module = ModuleType("openpilot.selfdrive.ui.ui_state")
   ui_state_module.ui_state = SimpleNamespace(is_offroad=lambda: True)

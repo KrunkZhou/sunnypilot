@@ -25,19 +25,19 @@ class TestCruisePolicy(unittest.TestCase):
                            (20., 1.3), (25., 1.05), (30., .95), (40., .75), (50., .75)):
       with self.subTest(speed=speed):
         self.assertAlmostEqual(self.policy['get_max_accel'](speed), maximum)
-        self.assertAlmostEqual(self.accel(speed + 10., speed, 0., 10.), maximum)
+        self.assertAlmostEqual(self.accel(speed + 10., speed, 0., 0., 10.), maximum)
 
   def test_custom_jerk_knots_limit_both_directions(self):
     for speed, jerk in ((0., 2.), (5., 2.), (10., 1.95), (15., 1.6), (20., 1.3), (25., 1.05), (40., .75)):
       for direction in (-1., 1.):
         with self.subTest(speed=speed, direction=direction):
-          self.assertAlmostEqual(self.accel(speed + direction * 10., speed, 0., DT), direction * jerk * DT)
+          self.assertAlmostEqual(self.accel(speed + direction * 10., speed, 0., 0., DT), direction * jerk * DT)
 
   def test_jerk_uses_its_own_breakpoints(self):
     self.policy['J_CRUISE_BP'] = [0., 20., 40.]
     self.policy['J_CRUISE_VALS'] = [3., 2., 1.]
-    self.assertAlmostEqual(self.accel(30., 20., 0., DT), .1)
-    self.assertAlmostEqual(self.accel(30., 20., 0., 10.), 1.3)
+    self.assertAlmostEqual(self.accel(30., 20., 0., 0., DT), .1)
+    self.assertAlmostEqual(self.accel(30., 20., 0., 0., 10.), 1.3)
 
   def test_sustained_targets_reach_custom_maximum_and_upstream_minimum(self):
     self.assertEqual(self.policy['A_CRUISE_MIN'], -.5)
@@ -45,7 +45,7 @@ class TestCruisePolicy(unittest.TestCase):
       with self.subTest(target=target):
         previous = 0.
         for _ in range(50):
-          acceleration = self.accel(target, 20., previous, DT)
+          acceleration = self.accel(target, 20., previous, previous, DT)
           self.assertLessEqual(abs(acceleration - previous), .065 + 1e-8)
           previous = acceleration
         self.assertAlmostEqual(previous, expected)
@@ -53,11 +53,16 @@ class TestCruisePolicy(unittest.TestCase):
   def test_reset_history_outside_target_limits_recovers_without_a_jump(self):
     for previous, expected in ((2., 1.935), (-1.2, -1.135)):
       with self.subTest(previous=previous):
-        self.assertAlmostEqual(self.accel(30., 20., previous, DT), expected)
+        self.assertAlmostEqual(self.accel(30., 20., previous, previous, DT), expected)
+
+  def test_upstream_braking_seed_is_respected(self):
+    # A lower previous final target may bypass the cruise-only downward slew.
+    self.assertAlmostEqual(self.accel(0., 40., 1., -.5, DT), -.5)
+    self.assertAlmostEqual(self.accel(0., 40., 1., 1., DT), 1. - .75 * DT)
 
   def test_global_acceleration_limit_remains_authoritative(self):
     self.policy['ACCEL_MAX'] = 1.
-    self.assertAlmostEqual(self.accel(30., 20., 0., 10.), 1.)
+    self.assertAlmostEqual(self.accel(30., 20., 0., 0., 10.), 1.)
 
 
 @unittest.skipIf(np is None, 'NumPy is required for the ideal cruise-policy plant')
@@ -107,7 +112,7 @@ class TestNavigationSpeedReplay(unittest.TestCase):
     self.assertIsNone(decisions[1].speed_cap)
     policy = load_cruise_policy()
     previous = -.8
-    acceleration = policy['get_cruise_accel'](50 / 3.6, 10., previous, DT)
+    acceleration = policy['get_cruise_accel'](50 / 3.6, 10., previous, previous, DT)
     jerk = float(np.interp(10., policy['J_CRUISE_BP'], policy['J_CRUISE_VALS']))
     self.assertLessEqual(acceleration - previous, jerk * DT + 1e-8)
     self.assertLess(acceleration, 0.)

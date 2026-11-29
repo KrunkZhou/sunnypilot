@@ -13,7 +13,7 @@ from pathlib import Path
 from openpilot.system.vehicle_telemetry.clock import NANO, MessageClock, TrustedClock, boot_id, boot_ns, ntp_synchronized
 from openpilot.system.vehicle_telemetry.state import METRICS, timestamp_seconds, utc_timestamp, valid_snapshot, vehicle_identity
 from openpilot.system.vehicle_telemetry.store import Outbox, Staging
-from openpilot.system.vehicle_telemetry.uploader import connection_recovered, upload_loop
+from openpilot.system.vehicle_telemetry.uploader import RECOVERED, upload_loop
 
 ROOT = Path("/data/rtzs/vehicle_telemetry")
 RUNTIME = Path("/dev/shm/vehicle_telemetry")
@@ -220,7 +220,7 @@ class Collector:
     return {"snapshot": self.latest, "availability": availability, "boot_id": self.boot, "heartbeat": now}
 
 
-def collect_loop(stopped, outbox_path=ROOT / "outbox.sqlite3", runtime=RUNTIME):
+def collect_loop(stopped, outbox_path=ROOT / "outbox.sqlite3", runtime=RUNTIME, recovered=RECOVERED):
   import openpilot.cereal.messaging as messaging
   from opendbc.car.structs import car
   from openpilot.common.params import Params
@@ -304,7 +304,7 @@ def collect_loop(stopped, outbox_path=ROOT / "outbox.sqlite3", runtime=RUNTIME):
         next_ntp = now + 10 * NANO
       if not was_trusted and collector.clock.anchor is not None:
         collector.checkpoint(now)
-        connection_recovered()
+        recovered.set()
       if (first_sample and collector.samples) or now - collector.last_checkpoint >= 30 * NANO:
         collector.checkpoint(now)
         if collector.samples:
@@ -325,7 +325,7 @@ def collect_loop(stopped, outbox_path=ROOT / "outbox.sqlite3", runtime=RUNTIME):
     outbox.close()
 
 
-def start_workers(stopped):
+def start_workers(stopped, recovered=RECOVERED):
   """Only primary Athena calls this; failures never escape into its RPC loop."""
   def run():
     from openpilot.common.swaglog import cloudlog
@@ -335,7 +335,7 @@ def start_workers(stopped):
         RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock = (RUNTIME / "collector.lock").open("a")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        collect_loop(stopped)
+        collect_loop(stopped, recovered=recovered)
       except Exception:
         cloudlog.exception("vehicle telemetry collection failed; retrying independently of Athena")
         stopped.wait(5)
@@ -343,7 +343,8 @@ def start_workers(stopped):
         if lock is not None:
           lock.close()
   collector = threading.Thread(target=run, name="vehicle_telemetry_collect", daemon=True)
-  uploader = threading.Thread(target=upload_loop, args=(ROOT / "outbox.sqlite3", boot_id(), stopped), name="vehicle_telemetry_upload", daemon=True)
+  uploader = threading.Thread(target=upload_loop, args=(ROOT / "outbox.sqlite3", boot_id(), stopped, recovered),
+                              name="vehicle_telemetry_upload", daemon=True)
   collector.start()
   uploader.start()
   return collector, uploader
