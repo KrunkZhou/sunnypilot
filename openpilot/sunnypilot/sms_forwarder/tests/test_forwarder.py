@@ -42,9 +42,9 @@ class FakeModem:
     return self.delete_results.get((storage, index), self.delete_success)
 
 
-def queue_acknowledged(store: MessageStore, raw_pdu: str, index: int = 8) -> str:
+def queue_acknowledged(store: MessageStore, raw_pdu: str, index: int = 8, storage: str = "SM") -> str:
   digest = hashlib.sha256(bytes.fromhex(raw_pdu)).hexdigest()
-  stored = StoredPDU("SM", index, raw_pdu, digest)
+  stored = StoredPDU(storage, index, raw_pdu, digest)
   decoded = DecodedPDU("+14165551234", datetime.now(UTC), "hello", None)
   store.add_pdu(stored, decoded, ICCID, datetime.now(UTC))
   message_id = store.pending()[0].message_id
@@ -80,6 +80,93 @@ def test_sim_swap_preserves_acknowledged_queue_and_slot(tmp_path) -> None:
   SMSForwarder("dongle", store, modem, FakeUploader()).cleanup()
   assert modem.deleted == []
   assert store.counts() == (1, 0, 1)
+  store.close()
+
+
+def test_sim_swap_still_cleans_acknowledged_modem_memory(tmp_path) -> None:
+  store = MessageStore(str(tmp_path / "queue.sqlite3"))
+  pdu = sms_deliver_pdu("already forwarded")
+  queue_acknowledged(store, pdu, storage="ME")
+  modem = FakeModem("8999999999999999999", {("ME", 8): PDURead("found", pdu)})
+
+  SMSForwarder("dongle", store, modem, FakeUploader()).cleanup()
+
+  assert modem.deleted == [("ME", 8)]
+  assert store.counts() == (0, 0, 0)
+  store.close()
+
+
+@pytest.mark.parametrize("storage, sim_changed", [("SM", False), ("ME", False), ("ME", True)])
+def test_reappearing_acknowledged_multipart_fragment_is_cleaned_without_upload(tmp_path, storage, sim_changed) -> None:
+  queue_path = str(tmp_path / "queue.sqlite3")
+  store = MessageStore(queue_path)
+  pdus = [sms_deliver_pdu(body, udh=concat_8(42, 2, index)) for index, body in enumerate(("hello ", "world"), start=1)]
+  for index, pdu in enumerate(pdus, start=1):
+    store.add_pdu(StoredPDU(storage, index, pdu, hashlib.sha256(bytes.fromhex(pdu)).hexdigest()), decode_sms_deliver(pdu), ICCID, datetime.now(UTC))
+  message_id = store.pending()[0].message_id
+  store.mark_acknowledged([message_id])
+  modem = FakeModem(ICCID, {(storage, index): PDURead("found", pdu) for index, pdu in enumerate(pdus, start=1)})
+  SMSForwarder("dongle", store, modem, FakeUploader()).cleanup()
+  assert store.counts() == (0, 0, 0)
+  store.close()
+
+  store = MessageStore(queue_path)
+  active_sim = "8999999999999999999" if sim_changed else ICCID
+  fragment = pdus[1]
+  assert not store.add_pdu(StoredPDU(storage, 10, fragment, hashlib.sha256(bytes.fromhex(fragment)).hexdigest()),
+                           decode_sms_deliver(fragment), active_sim, datetime.now(UTC))
+  assert store.pending() == []
+  assert len(store.replay_cleanup_locations()) == 1
+  modem = FakeModem(active_sim, {(storage, 10): PDURead("retry")})
+  forwarder = SMSForwarder("dongle", store, modem, FakeUploader())
+  forwarder.cleanup()
+  assert len(store.replay_cleanup_locations()) == 1
+  assert modem.deleted == []
+
+  modem.reads[(storage, 10)] = PDURead("found", fragment)
+  forwarder.cleanup()
+  assert modem.deleted == [(storage, 10)]
+  assert store.replay_cleanup_locations() == []
+  assert store.counts() == (0, 0, 0)
+  store.close()
+
+
+def test_scan_discards_results_if_sim_changes_during_collection(tmp_path) -> None:
+  store = MessageStore(str(tmp_path / "queue.sqlite3"))
+  pdu = sms_deliver_pdu("uncertain SIM")
+
+  class ChangingSIM(FakeModem):
+    def scan(self) -> list[StoredPDU]:
+      self.iccid = "8999999999999999999"
+      return [StoredPDU("ME", 1, pdu, hashlib.sha256(bytes.fromhex(pdu)).hexdigest())]
+
+  assert not SMSForwarder("dongle", store, ChangingSIM(ICCID), FakeUploader()).scan()
+  assert store.counts() == (0, 0, 0)
+  store.close()
+
+
+def test_replayed_sim_slot_waits_for_original_sim_and_checks_reuse(tmp_path) -> None:
+  store = MessageStore(str(tmp_path / "queue.sqlite3"))
+  pdu = sms_deliver_pdu("already forwarded")
+  queue_acknowledged(store, pdu)
+  modem = FakeModem(ICCID, {("SM", 8): PDURead("found", pdu)})
+  forwarder = SMSForwarder("dongle", store, modem, FakeUploader())
+  forwarder.cleanup()
+  store.add_pdu(StoredPDU("SM", 8, pdu, hashlib.sha256(bytes.fromhex(pdu)).hexdigest()),
+                decode_sms_deliver(pdu), ICCID, datetime.now(UTC))
+  modem.iccid = "8999999999999999999"
+  modem.read_calls.clear()
+  modem.deleted.clear()
+
+  forwarder.cleanup()
+  assert modem.read_calls == []
+  assert len(store.replay_cleanup_locations()) == 1
+
+  modem.iccid = ICCID
+  modem.reads[("SM", 8)] = PDURead("found", sms_deliver_pdu("new occupant"))
+  forwarder.cleanup()
+  assert modem.deleted == []
+  assert store.replay_cleanup_locations() == []
   store.close()
 
 

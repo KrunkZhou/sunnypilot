@@ -16,6 +16,8 @@ from typing import Literal
 AT_PORT = "/dev/modem_at0"
 AT_LOCK = "/dev/shm/modem.lock"
 MODEM_STATE_PATH = "/dev/shm/modem"
+AT_LINE_TIMEOUT = 5.0
+SMS_LIST_TIMEOUT = 30.0
 
 _CMGL_HEADER = re.compile(r"^\+CMGL:\s*(\d+),")
 _HEX_LINE = re.compile(r"^[0-9A-Fa-f]+$")
@@ -25,6 +27,7 @@ _HEX_LINE = re.compile(r"^[0-9A-Fa-f]+$")
 class ATResult:
   ok: bool
   lines: tuple[str, ...]
+  error: str = ""
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,7 @@ class ATClient:
     self.port = port
     self.lock_path = lock_path
 
-  def command(self, command: str, timeout: float = 5.0) -> ATResult | None:
+  def command(self, command: str, timeout: float = AT_LINE_TIMEOUT) -> ATResult | None:
     lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     try:
       try:
@@ -58,13 +61,29 @@ class ATClient:
       try:
         with _serial_port(self.port, 9600) as serial_fd:
           termios.tcflush(serial_fd, termios.TCIFLUSH)
+          deadline = time.monotonic() + timeout
           pending = (command + "\r").encode()
           while pending:
-            pending = pending[os.write(serial_fd, pending):]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+              return None
+            _, writable, _ = select.select([], [serial_fd], [], remaining)
+            if not writable:
+              return None
+            try:
+              written = os.write(serial_fd, pending)
+            except BlockingIOError:
+              continue
+            if written <= 0:
+              return None
+            pending = pending[written:]
           lines = []
           while True:
-            raw = _read_line(serial_fd, timeout)
-            if not raw:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+              return None
+            raw = _read_line(serial_fd, min(AT_LINE_TIMEOUT, remaining))
+            if not raw or not raw.endswith(b"\n"):
               return None
             line = raw.decode(errors="ignore").strip()
             if not line or line == command:
@@ -72,7 +91,7 @@ class ATClient:
             if line == "OK":
               return ATResult(ok=True, lines=tuple(lines))
             if line == "ERROR" or line.startswith(("+CME ERROR", "+CMS ERROR")):
-              return ATResult(ok=False, lines=tuple(lines))
+              return ATResult(ok=False, lines=tuple(lines), error=line)
             lines.append(line)
       except OSError:
         return None
@@ -107,7 +126,7 @@ class SMSModem:
       selected = self.client.command(f'AT+CPMS="{storage}"')
       if selected is None or not selected.ok:
         continue
-      response = self.client.command("AT+CMGL=4")
+      response = self.client.command("AT+CMGL=4", timeout=SMS_LIST_TIMEOUT)
       if response is None or not response.ok:
         # A busy or unavailable storage must not discard reads from the other storage.
         continue
@@ -128,9 +147,14 @@ class SMSModem:
     if response is None:
       return PDURead("retry")
     if not response.ok:
-      return PDURead("missing")
+      # 3GPP TS 27.005 section 3.2.5: 321 is an invalid memory index.
+      if re.fullmatch(r"\+CMS ERROR:\s*321", response.error):
+        return PDURead("missing")
+      # An explicit error can also mean a busy or temporarily unavailable modem.
+      # It does not prove the stored message is gone.
+      return PDURead("retry")
     raw_pdu = _find_pdu(response.lines)
-    return PDURead("found", raw_pdu) if raw_pdu else PDURead("missing")
+    return PDURead("found", raw_pdu) if raw_pdu else PDURead("retry")
 
   def delete(self, storage: str, index: int) -> bool | None:
     """Return success, False for an explicit error, or None when the modem is unavailable."""
@@ -178,7 +202,7 @@ def _find_pdu(lines: tuple[str, ...]) -> str:
 
 @contextmanager
 def _serial_port(port: str, baudrate: int):
-  file_descriptor = os.open(port, os.O_RDWR | os.O_NOCTTY)
+  file_descriptor = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
   try:
     attrs = termios.tcgetattr(file_descriptor)
     attrs[0] = 0
@@ -198,7 +222,10 @@ def _read_line(file_descriptor: int, timeout: float) -> bytes:
   data = bytearray()
   deadline = time.monotonic() + timeout
   while True:
-    readable, _, _ = select.select([file_descriptor], [], [], max(0.0, deadline - time.monotonic()))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      return bytes(data)
+    readable, _, _ = select.select([file_descriptor], [], [], remaining)
     if not readable:
       return bytes(data)
     value = os.read(file_descriptor, 1)
