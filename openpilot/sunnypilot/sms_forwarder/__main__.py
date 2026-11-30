@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.sms_forwarder.modem import SMSModem, pdu_digest
 from openpilot.sunnypilot.sms_forwarder.pdu import PDUError, UnsupportedPDU, decode_sms_deliver
-from openpilot.sunnypilot.sms_forwarder.store import MessageStore, default_store_path
+from openpilot.sunnypilot.sms_forwarder.store import CleanupLocation, MessageStore, default_store_path
 from openpilot.sunnypilot.sms_forwarder.uploader import RTZUploader
 
 
@@ -43,7 +43,7 @@ class SMSForwarder:
     if not sim_iccid:
       return False
     stored_messages = self.modem.scan()
-    if stored_messages is None:
+    if stored_messages is None or self.modem.current_iccid() != sim_iccid:
       return False
     received_at = datetime.now(UTC)
     added = 0
@@ -67,34 +67,43 @@ class SMSForwarder:
       return
     unavailable_storage = set()
     for message in self.store.cleanup_messages():
-      if message.sim_iccid != current_iccid:
-        continue
       for location in message.locations:
-        if location.storage in unavailable_storage:
+        # ME belongs to the modem, so an acknowledged PDU remains eligible after
+        # a SIM change. SM slots belong to the SIM and must wait for its return.
+        if location.storage == "SM" and location.sim_iccid != current_iccid:
           continue
-        read = self.modem.read(location.storage, location.index)
-        if read.status == "retry":
-          # Retry each unavailable storage next poll without blocking the other storage.
-          unavailable_storage.add(location.storage)
-          continue
-        if read.status == "missing":
-          self.store.discard_location(location)
-          continue
-        try:
-          matches = pdu_digest(read.raw_pdu) == location.digest
-        except ValueError:
-          matches = False
-        if not matches:
-          # The slot was reused. Forget our stale reference but never delete the new message.
-          self.store.discard_location(location)
-        else:
-          deleted = self.modem.delete(location.storage, location.index)
-          if deleted:
-            self.store.discard_location(location)
-          elif deleted is None:
-            unavailable_storage.add(location.storage)
+        self._cleanup_location(location, unavailable_storage)
       if self.store.finish_cleanup(message.message_id):
         cloudlog.info("Removed acknowledged SIM message from the local queue")
+    for location in self.store.replay_cleanup_locations():
+      if location.storage == "SM" and location.sim_iccid != current_iccid:
+        continue
+      self._cleanup_location(location, unavailable_storage)
+
+  def _cleanup_location(self, location: CleanupLocation, unavailable_storage: set[str]) -> None:
+    if location.storage in unavailable_storage:
+      return
+    read = self.modem.read(location.storage, location.index)
+    if read.status == "retry":
+      # Retry each unavailable storage next poll without blocking the other storage.
+      unavailable_storage.add(location.storage)
+      return
+    if read.status == "missing":
+      self.store.discard_location(location)
+      return
+    try:
+      matches = pdu_digest(read.raw_pdu) == location.digest
+    except ValueError:
+      matches = False
+    if not matches:
+      # The slot was reused. Forget our stale reference but never delete the new message.
+      self.store.discard_location(location)
+    else:
+      deleted = self.modem.delete(location.storage, location.index)
+      if deleted:
+        self.store.discard_location(location)
+      elif deleted is None:
+        unavailable_storage.add(location.storage)
 
   def run(self, stop_event: threading.Event) -> None:
     next_scan = 0.0

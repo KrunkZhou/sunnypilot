@@ -67,6 +67,55 @@ class MessageStore:
   def add_pdu(self, stored: StoredPDU, decoded: DecodedPDU, sim_iccid: str, received_at: datetime) -> bool:
     concat = decoded.concat
     with self.connection:
+      # ME belongs to the modem. Keep the owner of a known complete message,
+      # including acknowledged messages whose queue bodies were removed. An
+      # incomplete message may be recollected under the current SIM so its
+      # previously unseen fragments do not end up split between two owners.
+      if stored.storage == "ME":
+        owner = self.connection.execute(
+          """
+          SELECT h.sim_iccid FROM pdu_history h WHERE h.digest=? AND (
+            h.acknowledged=1 OR (h.seen_me=1 AND EXISTS (
+              SELECT 1 FROM parts p WHERE p.sim_iccid=h.sim_iccid AND p.digest=h.digest AND p.message_id IS NOT NULL
+            ))
+          ) ORDER BY h.acknowledged DESC, h.first_seen, h.sim_iccid LIMIT 1
+          """,
+          (stored.digest,),
+        ).fetchone()
+        if owner is not None:
+          sim_iccid = owner["sim_iccid"]
+      self.connection.execute(
+        """
+        INSERT INTO pdu_history (sim_iccid, digest, first_seen, seen_me, seen_sm)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(sim_iccid, digest) DO UPDATE SET
+          seen_me=MAX(seen_me, excluded.seen_me), seen_sm=MAX(seen_sm, excluded.seen_sm)
+        """,
+        (sim_iccid, stored.digest, _utc_iso(received_at), stored.storage == "ME", stored.storage == "SM"),
+      )
+      history = self.connection.execute(
+        "SELECT first_seen, acknowledged FROM pdu_history WHERE sim_iccid=? AND digest=?", (sim_iccid, stored.digest),
+      ).fetchone()
+      acknowledged = history["acknowledged"]
+      if stored.storage == "ME":
+        acknowledged = self.connection.execute(
+          "SELECT MAX(acknowledged) FROM pdu_history WHERE digest=?", (stored.digest,),
+        ).fetchone()[0]
+      # Retire references to a reused physical slot. ME slot numbers are shared
+      # across SIMs; a different SIM's SM slot is a different physical location.
+      for table in ("locations", "replay_locations"):
+        self.connection.execute(
+          f"DELETE FROM {table} WHERE storage=? AND slot=? AND (?='ME' OR sim_iccid=?)",
+          (stored.storage, stored.index, stored.storage, sim_iccid),
+        )
+      if acknowledged:
+        # A single acknowledged multipart fragment can be cleaned up directly;
+        # recreating its full message would both delay cleanup and risk replay.
+        self.connection.execute(
+          "INSERT INTO replay_locations (sim_iccid, storage, slot, digest) VALUES (?, ?, ?, ?)",
+          (sim_iccid, stored.storage, stored.index, stored.digest),
+        )
+        return False
       inserted = self.connection.execute(
         """
         INSERT OR IGNORE INTO parts (
@@ -79,7 +128,7 @@ class MessageStore:
           sim_iccid,
           decoded.sender,
           _utc_iso(decoded.sent_at),
-          _utc_iso(received_at),
+          history["first_seen"],
           decoded.body,
           concat.reference if concat else None,
           concat.reference_bits if concat else None,
@@ -113,6 +162,16 @@ class MessageStore:
     placeholders = ",".join("?" for _ in message_ids)
     with self.connection:
       self.connection.execute(f"UPDATE outbox SET acknowledged=1 WHERE message_id IN ({placeholders})", message_ids)
+      self.connection.execute(
+        f"""
+        UPDATE pdu_history SET acknowledged=1 WHERE EXISTS (
+          SELECT 1 FROM parts WHERE parts.sim_iccid=pdu_history.sim_iccid AND parts.digest=pdu_history.digest
+          AND parts.message_id IN ({placeholders})
+        )
+        """,
+        message_ids,
+      )
+      self._acknowledge_proven_replays()
 
   def cleanup_messages(self) -> list[CleanupMessage]:
     messages = self.connection.execute(
@@ -135,12 +194,19 @@ class MessageStore:
       ))
     return result
 
+  def replay_cleanup_locations(self) -> list[CleanupLocation]:
+    rows = self.connection.execute(
+      "SELECT sim_iccid, storage, slot AS 'index', digest FROM replay_locations ORDER BY storage, slot, sim_iccid"
+    ).fetchall()
+    return [CleanupLocation(**dict(row)) for row in rows]
+
   def discard_location(self, location: CleanupLocation) -> None:
     with self.connection:
-      self.connection.execute(
-        "DELETE FROM locations WHERE sim_iccid=? AND storage=? AND slot=? AND digest=?",
-        (location.sim_iccid, location.storage, location.index, location.digest),
-      )
+      for table in ("locations", "replay_locations"):
+        self.connection.execute(
+          f"DELETE FROM {table} WHERE sim_iccid=? AND storage=? AND slot=? AND digest=?",
+          (location.sim_iccid, location.storage, location.index, location.digest),
+        )
 
   def finish_cleanup(self, message_id: str) -> bool:
     remaining = self.connection.execute(
@@ -160,6 +226,24 @@ class MessageStore:
     return tuple(self.connection.execute(
       "SELECT (SELECT COUNT(*) FROM parts), (SELECT COUNT(*) FROM outbox WHERE acknowledged=0), (SELECT COUNT(*) FROM outbox WHERE acknowledged=1)"
     ).fetchone())
+
+  def _acknowledge_proven_replays(self) -> None:
+    # Legacy versions may already have queued the same complete ME message for
+    # two SIMs. Retire an alias only when every exact PDU has server-ack proof.
+    self.connection.execute(
+      """
+      UPDATE outbox SET acknowledged=1 WHERE acknowledged=0
+        AND EXISTS (SELECT 1 FROM parts p WHERE p.message_id=outbox.message_id)
+        AND NOT EXISTS (
+          SELECT 1 FROM parts p JOIN pdu_history h ON h.sim_iccid=p.sim_iccid AND h.digest=p.digest
+          WHERE p.message_id=outbox.message_id AND h.acknowledged=0 AND (
+            h.seen_me=0 OR h.seen_sm=1 OR NOT EXISTS (
+              SELECT 1 FROM pdu_history accepted WHERE accepted.digest=p.digest AND accepted.acknowledged=1
+            )
+          )
+        )
+      """
+    )
 
   def _create_schema(self) -> None:
     self.connection.executescript(
@@ -200,20 +284,60 @@ class MessageStore:
         PRIMARY KEY (sim_iccid, storage, slot),
         FOREIGN KEY (sim_iccid, digest) REFERENCES parts(sim_iccid, digest) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS pdu_history (
+        sim_iccid TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        first_seen TEXT NOT NULL,
+        seen_me INTEGER NOT NULL DEFAULT 0,
+        seen_sm INTEGER NOT NULL DEFAULT 0,
+        acknowledged INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (sim_iccid, digest)
+      );
+      CREATE INDEX IF NOT EXISTS idx_pdu_history_modem ON pdu_history (digest, first_seen, sim_iccid) WHERE seen_me=1;
+      CREATE TABLE IF NOT EXISTS replay_locations (
+        sim_iccid TEXT NOT NULL,
+        storage TEXT NOT NULL CHECK(storage IN ('SM', 'ME')),
+        slot INTEGER NOT NULL,
+        digest TEXT NOT NULL,
+        PRIMARY KEY (sim_iccid, storage, slot),
+        FOREIGN KEY (sim_iccid, digest) REFERENCES pdu_history(sim_iccid, digest)
+      );
+      -- Upgrade only from evidence still in the queue. An incomplete or pending
+      -- legacy message is never assumed to have been acknowledged by the server.
+      INSERT INTO pdu_history (sim_iccid, digest, first_seen, seen_me, seen_sm, acknowledged)
+      SELECT p.sim_iccid, p.digest, p.received_at,
+        EXISTS (SELECT 1 FROM locations l WHERE l.sim_iccid=p.sim_iccid AND l.digest=p.digest AND l.storage='ME'),
+        EXISTS (SELECT 1 FROM locations l WHERE l.sim_iccid=p.sim_iccid AND l.digest=p.digest AND l.storage='SM'),
+        COALESCE(o.acknowledged, 0)
+      FROM parts p LEFT JOIN outbox o ON p.message_id=o.message_id WHERE true
+      ON CONFLICT(sim_iccid, digest) DO UPDATE SET
+        seen_me=MAX(seen_me, excluded.seen_me), seen_sm=MAX(seen_sm, excluded.seen_sm),
+        acknowledged=MAX(acknowledged, excluded.acknowledged);
       """
     )
+    self._acknowledge_proven_replays()
     self.connection.commit()
 
   def _assemble_messages(self) -> None:
+    # Keep unknown legacy fragments, but do not reassemble fragments already
+    # acknowledged elsewhere. SM observations remain independent across SIMs.
+    eligible = """
+      message_id IS NULL AND NOT EXISTS (
+        SELECT 1 FROM pdu_history own WHERE own.sim_iccid=parts.sim_iccid AND own.digest=parts.digest
+          AND (own.acknowledged=1 OR (own.seen_me=1 AND own.seen_sm=0 AND EXISTS (
+            SELECT 1 FROM pdu_history accepted WHERE accepted.digest=own.digest AND accepted.acknowledged=1
+          )))
+      )
+    """
     singles = self.connection.execute(
-      "SELECT * FROM parts WHERE message_id IS NULL AND concat_reference IS NULL ORDER BY received_at, digest"
+      f"SELECT * FROM parts WHERE {eligible} AND concat_reference IS NULL ORDER BY received_at, digest"
     ).fetchall()
     for part in singles:
       self._create_outbox([part])
 
     multipart = self.connection.execute(
-      """
-      SELECT * FROM parts WHERE message_id IS NULL AND concat_reference IS NOT NULL
+      f"""
+      SELECT * FROM parts WHERE {eligible} AND concat_reference IS NOT NULL
       ORDER BY sim_iccid, sender, concat_reference, concat_reference_bits, part_count, sent_at, digest
       """
     ).fetchall()
