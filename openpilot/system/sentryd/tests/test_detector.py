@@ -5,18 +5,19 @@ from openpilot.system.sentryd.detector import MotionDetector
 
 
 @pytest.mark.parametrize("threshold, sample_delta, expected_events", [
-  pytest.param(SENSITIVITY_TO_THRESHOLD["high"], 0.015, [], id="high-ignores-smaller-motion"),
-  pytest.param(0.01, 0.015, ["motion", "warning"], id="temporary-high-detected-smaller-motion"),
-  pytest.param(SENSITIVITY_TO_THRESHOLD["high"], 0.03, ["motion", "warning"], id="high-detects-qualifying-motion"),
-  pytest.param(SENSITIVITY_TO_THRESHOLD["standard"], 0.03, [], id="standard"),
-  pytest.param(SENSITIVITY_TO_THRESHOLD["low"], 0.03, [], id="low"),
+  pytest.param(SENSITIVITY_TO_THRESHOLD["high"], 0.03, [], id="high-ignores-smaller-motion"),
+  pytest.param(SENSITIVITY_TO_THRESHOLD["high"], 0.06, ["motion", "warning"], id="high-detects-qualifying-motion"),
+  pytest.param(SENSITIVITY_TO_THRESHOLD["standard"], 0.06, [], id="standard-ignores-smaller-motion"),
+  pytest.param(SENSITIVITY_TO_THRESHOLD["standard"], 0.10, ["motion", "warning"], id="standard-detects-qualifying-motion"),
+  pytest.param(SENSITIVITY_TO_THRESHOLD["low"], 0.10, [], id="low-ignores-smaller-motion"),
+  pytest.param(SENSITIVITY_TO_THRESHOLD["low"], 0.14, ["motion", "warning"], id="low-detects-qualifying-motion"),
 ])
-def test_restored_high_threshold_for_repeated_motion(threshold: float, sample_delta: float, expected_events: list[str]) -> None:
+def test_current_sensitivity_thresholds_for_repeated_motion(threshold: float, sample_delta: float, expected_events: list[str]) -> None:
   detector = MotionDetector(threshold_mps2=threshold, warning_persistence_seconds=1.0)
   assert detector.update((0.0, 0.0, 9.81), 0.0) is None
 
-  # Restored High ignores 0.015 m/s² differences, unlike the temporary 0.01
-  # setting, but still detects 0.03 m/s² differences that Standard and Low ignore.
+  # Each sensitivity must detect qualifying differences without accumulating
+  # evidence for noise below that setting's physical threshold.
   events = []
   for index in range(1, 11):
     event = detector.update((sample_delta * (index % 2), 0.0, 9.81), index / 10)
@@ -30,9 +31,9 @@ def test_high_ignores_subthreshold_three_axis_noise() -> None:
   detector = MotionDetector(threshold_mps2=SENSITIVITY_TO_THRESHOLD["high"], warning_persistence_seconds=1.0)
   assert detector.update((0.0, 0.0, 9.81), 0.0) is None
 
-  # The full vector difference is about 0.01709 m/s², below 0.02 m/s².
+  # The full vector difference is about 0.03541 m/s², below 0.04 m/s².
   for index in range(1, 101):
-    sample = (0.012, 0.012, 9.812) if index % 2 else (0.0, 0.0, 9.81)
+    sample = (0.025, 0.025, 9.812) if index % 2 else (0.0, 0.0, 9.81)
     assert detector.update(sample, index / 10) is None
   assert detector.motion_evidence_seconds == 0.0
   assert not detector.episode_active

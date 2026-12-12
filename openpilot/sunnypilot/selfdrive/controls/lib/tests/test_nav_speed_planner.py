@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 NATIVE_IMPORT_ERROR = None
 try:
@@ -12,8 +12,11 @@ try:
   from opendbc.car import structs
   from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
   from openpilot.common.test import OpenpilotTestCase
+  from openpilot.selfdrive.modeld.constants import ModelConstants
   from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
-  from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, LongitudinalPlanSource, A_CRUISE_MAX_BP, J_CRUISE_VALS
+  from openpilot.selfdrive.controls.lib.longitudinal_planner import (
+    LongitudinalPlanner, LongitudinalPlanSource, J_CRUISE_BP, J_CRUISE_VALS, get_cruise_accel,
+  )
   from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 except (ImportError, OSError) as exc:
   NATIVE_IMPORT_ERROR = str(exc)
@@ -109,7 +112,7 @@ class PlannerInputs(dict):
     return True
 
 
-def planner_inputs(*, speed=20., cruise=100., experimental=False, e2e_accel=1.):
+def planner_inputs(*, speed=20., cruise=100., e2e_accel=1.):
   services = {}
   for service in ('radarState', 'controlsState', 'vehicleParameters', 'carStateSP', 'liveMapDataSP',
                   'gpsLocation', 'gpsLocationExternal', 'carState', 'selfdriveState', 'carControl', 'modelV2'):
@@ -118,24 +121,25 @@ def planner_inputs(*, speed=20., cruise=100., experimental=False, e2e_accel=1.):
   cs.vEgo, cs.vCruise, cs.vCruiseCluster = speed, cruise, cruise
   services['controlsState'].longControlState = LongCtrlState.pid
   services['selfdriveState'].enabled = True
-  services['selfdriveState'].experimentalMode = experimental
   services['carControl'].enabled = True
   services['carControl'].longActive = True
   model = services['modelV2']
   model.orientationRate.z = [.001] * 33
   model.velocity.x = [speed] * 33
   model.position.x = [float(i) for i in range(33)]
+  model.position.t = ModelConstants.T_IDXS
+  for lead in model.init('leadsV3', len(ModelConstants.LEAD_T_OFFSETS)):
+    lead.a = [0.] * len(ModelConstants.LEAD_T_IDXS)
   model.action.desiredAcceleration = e2e_accel
   model.meta.disengagePredictions.gasPressProbs = [1.] * 6
   return PlannerInputs(services)
 
 
-def planner(*, cap=None, dec_active=False, mode='acc'):
+def planner(*, cap=None):
   cp = structs.CarParams()
   cp.openpilotLongitudinalControl = True
   cp.steerRatio, cp.wheelbase, cp.longitudinalActuatorDelay = 15., 2.7, .2
   result = LongitudinalPlanner(cp, custom.CarParamsSP.new_message().as_reader(), init_v=20.)
-  result.dec = SimpleNamespace(update=lambda sm: None, active=lambda: dec_active, mode=lambda: mode)
   result.navigation_speed = NavigationCandidate(cap)
   return result
 
@@ -182,20 +186,17 @@ class TestNavigationSpeedPlanner(OpenpilotTestCase):
     self.assertEqual((speed, acceleration), (6., -.8))
     self.assertEqual(subject.source, custom.LongitudinalPlanSP.LongitudinalPlanSource.sccVision)
 
-  def test_navigation_operates_above_lateral_gate_in_acc_and_blended(self):
-    for experimental, dec_active, mode in ((False, False, 'acc'), (True, False, 'acc'),
-                                            (True, True, 'acc'), (True, True, 'blended')):
-      with self.subTest(experimental=experimental, dec_active=dec_active, mode=mode):
-        subject = planner(cap=8., dec_active=dec_active, mode=mode)
-        for _ in range(10):
-          subject.update(planner_inputs(experimental=experimental))
-        self.assertEqual(subject.output_v_target, 8.)
-        self.assertLess(subject.a_cruise, 0.)
-        self.assertEqual(subject.mpc.source, LongitudinalPlanSource.cruise)
+  def test_navigation_operates_above_lateral_gate(self):
+    subject = planner(cap=8.)
+    for _ in range(10):
+      subject.update(planner_inputs())
+    self.assertEqual(subject.output_v_target, 8.)
+    self.assertLess(subject.a_cruise, 0.)
+    self.assertEqual(subject.mpc.source, LongitudinalPlanSource.cruise)
 
   def test_e2e_more_restrictive_acceleration_wins(self):
-    subject = planner(cap=8., dec_active=True, mode='blended')
-    subject.update(planner_inputs(experimental=True, e2e_accel=-3.))
+    subject = planner(cap=8.)
+    subject.update(planner_inputs(e2e_accel=-3.))
     self.assertEqual(subject.mpc.source, LongitudinalPlanSource.e2e)
     self.assertEqual(subject.output_a_target, -3.)
 
@@ -211,13 +212,19 @@ class TestNavigationSpeedPlanner(OpenpilotTestCase):
 
   def test_late_cap_and_release_preserve_cruise_slew_and_accel_limits(self):
     subject = planner()
+    cruise_policy = self.enterContext(patch('openpilot.selfdrive.controls.lib.longitudinal_planner.get_cruise_accel',
+                                           wraps=get_cruise_accel))
     for cap in (None, 6.25856, None):
       subject.navigation_speed.cap = cap
       for _ in range(20):
-        previous = subject.a_cruise
+        previous, previous_final = subject.a_cruise, subject.output_a_target
         subject.update(planner_inputs())
-        jerk = float(np.interp(20., A_CRUISE_MAX_BP, J_CRUISE_VALS))
-        self.assertLessEqual(abs(subject.a_cruise - previous), jerk * subject.dt + 1e-9)
+        cruise_args = cruise_policy.call_args.args
+        self.assertEqual(cruise_args[2:4], (previous, previous_final))
+        jerk = float(np.interp(cruise_args[1], J_CRUISE_BP, J_CRUISE_VALS))
+        # The lead/E2E target can seed stronger braking; recovery keeps the upward slew.
+        self.assertGreaterEqual(subject.a_cruise, min(previous, previous_final) - jerk * subject.dt - 1e-9)
+        self.assertLessEqual(subject.a_cruise, previous + jerk * subject.dt + 1e-9)
         self.assertGreaterEqual(subject.output_a_target, ACCEL_MIN)
         self.assertLessEqual(subject.output_a_target, ACCEL_MAX)
 

@@ -20,8 +20,8 @@ DEFAULT_ROOT = "/data/rtzs/sentry"
 MAX_CONFIG_FILE_SIZE = 128
 SENSITIVITY_TO_THRESHOLD = {"high": 0.04, "standard": 0.08, "low": 0.12}
 ALLOWED_MOTION_THRESHOLDS = tuple(SENSITIVITY_TO_THRESHOLD.values())
-LEGACY_HIGH_MOTION_THRESHOLD = 0.01
-READABLE_MOTION_THRESHOLDS = (*ALLOWED_MOTION_THRESHOLDS, LEGACY_HIGH_MOTION_THRESHOLD)
+LEGACY_HIGH_MOTION_THRESHOLDS = (0.01, 0.02)
+READABLE_MOTION_THRESHOLDS = (*ALLOWED_MOTION_THRESHOLDS, *LEGACY_HIGH_MOTION_THRESHOLDS)
 ALLOWED_WARNING_PERSISTENCE = (0.5, 1.0, 2.0, 5.0)
 
 CONFIG_FIELDS = (
@@ -144,7 +144,7 @@ class SentryConfigStore:
     self._validate_directory(self.root, "Sentry root")
     with self._lock(exclusive=False, create=False):
       current = self._load_locked()
-    if current.schema_version == SCHEMA_VERSION and current.motion_threshold_mps2 != LEGACY_HIGH_MOTION_THRESHOLD:
+    if current.schema_version == SCHEMA_VERSION and current.motion_threshold_mps2 not in LEGACY_HIGH_MOTION_THRESHOLDS:
       return current
     # Never upgrade a shared flock in place: concurrent readers could deadlock.
     # Revalidate the entire configuration after acquiring the writer lock so a
@@ -153,7 +153,7 @@ class SentryConfigStore:
       return self._migrate_locked(self._load_locked())
 
   def _migrate_locked(self, current: SentryConfig) -> SentryConfig:
-    if current.motion_threshold_mps2 == LEGACY_HIGH_MOTION_THRESHOLD:
+    if current.motion_threshold_mps2 in LEGACY_HIGH_MOTION_THRESHOLDS:
       threshold = SENSITIVITY_TO_THRESHOLD["high"]
       self._write_field_locked("motion_threshold_mps2", threshold)
       current = replace(current, motion_threshold_mps2=threshold)
@@ -420,7 +420,7 @@ class SentryConfigStore:
     if sensitivity is not None:
       try:
         threshold = _parse_exact_float(sensitivity, READABLE_MOTION_THRESHOLDS, "motion_threshold_mps2")
-        if threshold == LEGACY_HIGH_MOTION_THRESHOLD:
+        if threshold in LEGACY_HIGH_MOTION_THRESHOLDS:
           threshold = SENSITIVITY_TO_THRESHOLD["high"]
         config = replace(config, motion_threshold_mps2=threshold)
       except SentryConfigError:
