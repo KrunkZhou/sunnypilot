@@ -14,7 +14,6 @@ from pathlib import Path
 
 import numpy as np
 
-from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
 from openpilot.sunnypilot.external_navigation.speed_control import NavigationSpeedController, NavigationSpeedSample
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -27,7 +26,7 @@ DISTANCE_BUFFER = 8.
 def load_cruise_policy():
   """Compile the current pure cruise functions, without native planner imports."""
   source = ROOT / 'selfdrive/controls/lib/longitudinal_planner.py'
-  constants = {'A_CRUISE_MAX_VALS', 'A_CRUISE_MAX_BP', 'J_CRUISE_VALS', 'J_CRUISE_BP', 'A_CRUISE_MIN'}
+  constants = {'A_CRUISE_MAX_VALS', 'A_CRUISE_MAX_BP', 'J_CRUISE_VALS', 'J_CRUISE_BP', 'A_CRUISE_MIN', 'A_FORCE_DECEL_MIN'}
   functions = {'get_max_accel', 'get_cruise_accel'}
   statements = [node for node in ast.parse(source.read_text()).body
                 if (isinstance(node, ast.FunctionDef) and node.name in functions)
@@ -37,7 +36,7 @@ def load_cruise_policy():
   limits = {target.id: ast.literal_eval(node.value)
             for node in ast.parse(limits_source.read_text()).body if isinstance(node, ast.Assign)
             for target in node.targets if isinstance(target, ast.Name) and target.id in ('ACCEL_MIN', 'ACCEL_MAX')}
-  namespace = {'np': np, 'smooth_value': smooth_value, **limits}
+  namespace = {'np': np, **limits}
   exec(compile(ast.Module(body=statements, type_ignores=[]), str(source), 'exec'), namespace)
   if not (constants | functions).issubset(namespace):
     raise RuntimeError('cruise policy source shape changed; update the replay extractor')
