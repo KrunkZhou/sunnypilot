@@ -66,9 +66,9 @@ def test_consent_is_committed_before_enablement(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(("setter_name", "attribute", "value"), [
-  ("set_motion_threshold", "motion_threshold_mps2", 0.02),
   ("set_motion_threshold", "motion_threshold_mps2", 0.04),
   ("set_motion_threshold", "motion_threshold_mps2", 0.08),
+  ("set_motion_threshold", "motion_threshold_mps2", 0.12),
   ("set_warning_persistence", "warning_persistence_seconds", 0.5),
   ("set_warning_persistence", "warning_persistence_seconds", 1.0),
   ("set_warning_persistence", "warning_persistence_seconds", 2.0),
@@ -82,6 +82,27 @@ def test_every_allowed_tuning_value_round_trips(tmp_path, setter_name, attribute
   updated = getattr(store, setter_name)(value)
   assert getattr(updated, attribute) == value
   assert getattr(store.load(), attribute) == value
+
+
+@pytest.mark.parametrize("threshold", [0.04, 0.08, 0.12])
+def test_current_thresholds_are_preserved_without_migration(tmp_path, threshold):
+  store = make_store(tmp_path)
+  store.initialize()
+  store.enable_with_consent()
+  expected = store.set_motion_threshold(threshold)
+  before = {path.name: (path.read_bytes(), path.stat().st_ino) for path in store.config_dir.iterdir()}
+
+  assert store.initialize() == store.load() == expected
+  assert {path.name: (path.read_bytes(), path.stat().st_ino) for path in store.config_dir.iterdir()} == before
+
+
+@pytest.mark.parametrize("legacy_high", [0.01, 0.02])
+def test_legacy_thresholds_are_readable_for_migration_but_cannot_be_selected(tmp_path, legacy_high):
+  store = make_store(tmp_path)
+  expected = store.initialize()
+  with pytest.raises(SentryConfigError, match="motion_threshold_mps2 must be one of"):
+    store.set_motion_threshold(legacy_high)
+  assert store.load() == expected
 
 
 def test_pre_replace_file_sync_failure_retains_old_value_and_cleans_temporary_file(tmp_path, monkeypatch) -> None:
@@ -165,9 +186,9 @@ def test_missing_fixed_lock_fails_closed_until_explicit_reset(tmp_path) -> None:
   store = make_store(tmp_path)
   store.initialize()
   store.lock_path.unlink()
-  with pytest.raises(SentryConfigError, match="cannot open.*lock"):
+  with pytest.raises(SentryConfigError, match=r"cannot open.*lock"):
     store.load()
-  with pytest.raises(SentryConfigError, match="cannot open.*lock"):
+  with pytest.raises(SentryConfigError, match=r"cannot open.*lock"):
     store.initialize()
   config, quarantine = store.reset()
   assert config == SentryConfig() and quarantine is not None
@@ -181,7 +202,7 @@ def test_symlinked_fixed_lock_is_rejected_without_touching_target(tmp_path) -> N
   outside = tmp_path / "outside.lock"
   outside.write_bytes(b"outside")
   store.lock_path.symlink_to(outside)
-  with pytest.raises(SentryConfigError, match="cannot open.*lock"):
+  with pytest.raises(SentryConfigError, match=r"cannot open.*lock"):
     store.load()
   assert outside.read_bytes() == b"outside"
 
@@ -218,7 +239,7 @@ def test_imports_only_valid_legacy_tuning_and_requires_fresh_consent(tmp_path, l
   (legacy / "SentryModeConsentVersion").write_text("1")
   store = SentryConfigStore(tmp_path / "sentry", legacy)
   config = store.initialize()
-  assert config.motion_threshold_mps2 == 0.02
+  assert config.motion_threshold_mps2 == 0.04
   assert config.warning_persistence_seconds == 2.0
   assert not config.enabled and config.capture_upload_consent_version == 0
   assert not (legacy / "SentryModeSensitivity").exists()
@@ -309,25 +330,26 @@ def test_concurrent_updates_never_expose_partial_files(tmp_path) -> None:
     except Exception as exc:  # pragma: no cover - assertion reports the concrete race
       errors.append(exc)
 
-  threads = [threading.Thread(target=update, args=(value,)) for value in (0.02, 0.04, 0.08)]
+  threads = [threading.Thread(target=update, args=(value,)) for value in (0.04, 0.08, 0.12)]
   for thread in threads:
     thread.start()
   for thread in threads:
     thread.join()
   assert errors == []
-  assert store.load().motion_threshold_mps2 in (0.02, 0.04, 0.08)
+  assert store.load().motion_threshold_mps2 in (0.04, 0.08, 0.12)
 
 
 @pytest.mark.parametrize("entrypoint", ["initialize", "load"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_saved_high_migrates_only_threshold_and_preserves_consent_and_data(tmp_path, entrypoint, enabled):
+@pytest.mark.parametrize("legacy_high", ["0.01", "0.02"])
+def test_saved_high_migrates_only_threshold_and_preserves_consent_and_data(tmp_path, entrypoint, enabled, legacy_high):
   store = make_store(tmp_path)
   store.initialize()
   if enabled:
     store.enable_with_consent()
   store.set_warning_persistence(5.0)
   threshold = store.config_dir / "motion_threshold_mps2"
-  threshold.write_text("0.01\n")
+  threshold.write_text(f"{legacy_high}\n")
   original = {path.name: path.read_bytes() for path in store.config_dir.iterdir() if path != threshold}
   lock_inode = store.lock_path.stat().st_ino
   (store.root / "outbox.sqlite3").write_bytes(b"pending queue")
@@ -336,8 +358,8 @@ def test_saved_high_migrates_only_threshold_and_preserves_consent_and_data(tmp_p
   (media / "capture.jpg").write_bytes(b"queued media")
 
   config = getattr(store, entrypoint)()
-  assert config.motion_threshold_mps2 == 0.02 and config.effective_enabled == enabled
-  assert threshold.read_text() == "0.02\n" and threshold.stat().st_mode & 0o777 == 0o600
+  assert config.motion_threshold_mps2 == 0.04 and config.effective_enabled == enabled
+  assert threshold.read_text() == "0.04\n" and threshold.stat().st_mode & 0o777 == 0o600
   assert {path.name: path.read_bytes() for path in store.config_dir.iterdir() if path != threshold} == original
   assert store.lock_path.stat().st_ino == lock_inode
   assert (store.root / "outbox.sqlite3").read_bytes() == b"pending queue"
@@ -349,11 +371,12 @@ def test_saved_high_migrates_only_threshold_and_preserves_consent_and_data(tmp_p
 
 @pytest.mark.parametrize("entrypoint", ["initialize", "load"])
 @pytest.mark.parametrize("corruption", ["missing", "future", "invalid", "symlink"])
-def test_high_migration_never_overwrites_incomplete_or_corrupt_configuration(tmp_path, entrypoint, corruption):
+@pytest.mark.parametrize("legacy_high", ["0.01", "0.02"])
+def test_high_migration_never_overwrites_incomplete_or_corrupt_configuration(tmp_path, entrypoint, corruption, legacy_high):
   store = make_store(tmp_path)
   store.initialize()
   threshold = store.config_dir / "motion_threshold_mps2"
-  threshold.write_text("0.01\n")
+  threshold.write_text(f"{legacy_high}\n")
   if corruption == "missing":
     (store.config_dir / "enabled").unlink()
   elif corruption == "future":
@@ -363,36 +386,38 @@ def test_high_migration_never_overwrites_incomplete_or_corrupt_configuration(tmp
   else:
     threshold.unlink()
     outside = tmp_path / "outside"
-    outside.write_text("0.01\n")
+    outside.write_text(f"{legacy_high}\n")
     threshold.symlink_to(outside)
   with pytest.raises(SentryConfigError):
     getattr(store, entrypoint)()
-  assert threshold.read_text() == "0.01\n"
+  assert threshold.read_text() == f"{legacy_high}\n"
 
 
-def test_high_migration_sync_failure_surfaces_and_can_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_high", ["0.01", "0.02"])
+def test_high_migration_sync_failure_surfaces_and_can_retry(tmp_path, monkeypatch, legacy_high):
   store = make_store(tmp_path)
   store.initialize()
   threshold = store.config_dir / "motion_threshold_mps2"
-  threshold.write_text("0.01\n")
+  threshold.write_text(f"{legacy_high}\n")
   original_fsync = os.fsync
 
   def disk_full(_fd):
     raise OSError(28, "No space left on device")
 
   monkeypatch.setattr(os, "fsync", disk_full)
-  with pytest.raises(SentryConfigError, match="motion_threshold_mps2.*No space left"):
+  with pytest.raises(SentryConfigError, match=r"motion_threshold_mps2.*No space left"):
     store.load()
-  assert threshold.read_text() == "0.01\n"
+  assert threshold.read_text() == f"{legacy_high}\n"
   assert not any(path.name.startswith(".motion_threshold_mps2.") for path in store.config_dir.iterdir())
   monkeypatch.setattr(os, "fsync", original_fsync)
-  assert store.load().motion_threshold_mps2 == 0.02
+  assert store.load().motion_threshold_mps2 == 0.04
 
 
-def test_high_migration_revalidates_after_shared_reader_releases_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_high", ["0.01", "0.02"])
+def test_high_migration_revalidates_after_shared_reader_releases_lock(tmp_path, monkeypatch, legacy_high):
   store = make_store(tmp_path)
   store.initialize()
-  (store.config_dir / "motion_threshold_mps2").write_text("0.01\n")
+  (store.config_dir / "motion_threshold_mps2").write_text(f"{legacy_high}\n")
   original_lock = store._prepared_exclusive_lock
   writer = make_store(tmp_path)
 
@@ -407,10 +432,11 @@ def test_high_migration_revalidates_after_shared_reader_releases_lock(tmp_path, 
   assert (store.config_dir / "motion_threshold_mps2").read_text() == "0.08\n"
 
 
-def test_concurrent_high_readers_commit_only_one_migration(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_high", ["0.01", "0.02"])
+def test_concurrent_high_readers_commit_only_one_migration(tmp_path, monkeypatch, legacy_high):
   store = make_store(tmp_path)
   store.initialize()
-  (store.config_dir / "motion_threshold_mps2").write_text("0.01\n")
+  (store.config_dir / "motion_threshold_mps2").write_text(f"{legacy_high}\n")
   original_write = store._write_field_locked
   writes, errors, results = [], [], []
   barrier = threading.Barrier(4)
@@ -433,8 +459,8 @@ def test_concurrent_high_readers_commit_only_one_migration(tmp_path, monkeypatch
   for thread in threads:
     thread.join(timeout=2)
   assert not any(thread.is_alive() for thread in threads)
-  assert errors == [] and results == [0.02] * 4
-  assert writes == [("motion_threshold_mps2", 0.02)]
+  assert errors == [] and results == [0.04] * 4
+  assert writes == [("motion_threshold_mps2", 0.04)]
 
 
 def test_bounded_reader_fails_closed_on_contended_config_lock(tmp_path) -> None:
@@ -503,7 +529,7 @@ def downgrade_to_schema_one(store):
 
 
 @pytest.mark.parametrize("entrypoint", ["initialize", "load"])
-@pytest.mark.parametrize("legacy_high", [False, True])
+@pytest.mark.parametrize("legacy_high", [None, "0.01", "0.02"])
 def test_schema_one_migration_preserves_config_and_queue(tmp_path, entrypoint, legacy_high):
   store = make_store(tmp_path)
   store.initialize()
@@ -512,7 +538,7 @@ def test_schema_one_migration_preserves_config_and_queue(tmp_path, entrypoint, l
   store.set_warning_persistence(5.0)
   downgrade_to_schema_one(store)
   if legacy_high:
-    (store.config_dir / "motion_threshold_mps2").write_text("0.01\n")
+    (store.config_dir / "motion_threshold_mps2").write_text(f"{legacy_high}\n")
   preserved = {name: (store.config_dir / name).read_bytes() for name in (
     "enabled", "capture_upload_consent_version", "warning_persistence_seconds")}
   (store.root / "outbox.sqlite3").write_bytes(b"pending queue")
@@ -524,7 +550,7 @@ def test_schema_one_migration_preserves_config_and_queue(tmp_path, entrypoint, l
   result = getattr(store, entrypoint)()
   assert result.schema_version == SCHEMA_VERSION == 2
   assert result.wait_for_driver_exit and result.effective_enabled
-  assert result.motion_threshold_mps2 == (0.02 if legacy_high else 0.08)
+  assert result.motion_threshold_mps2 == (0.04 if legacy_high else 0.08)
   assert {name: (store.config_dir / name).read_bytes() for name in preserved} == preserved
   assert (store.config_dir / "wait_for_driver_exit").read_text() == "1\n"
   assert (store.config_dir / "wait_for_driver_exit").stat().st_mode & 0o777 == 0o600
@@ -594,7 +620,7 @@ def test_schema_two_missing_driver_exit_field_is_not_migrated_or_repaired(tmp_pa
   field = store.config_dir / "wait_for_driver_exit"
   field.unlink()
   for action in (store.load, store.initialize, lambda: store.set_wait_for_driver_exit(False)):
-    with pytest.raises(SentryConfigError, match="missing.*wait_for_driver_exit"):
+    with pytest.raises(SentryConfigError, match=r"missing.*wait_for_driver_exit"):
       action()
   assert not field.exists()
 

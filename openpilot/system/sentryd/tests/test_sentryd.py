@@ -125,6 +125,8 @@ def test_default_submaster_tracks_the_intentional_ten_hz_consumer(monkeypatch) -
   messaging = types.ModuleType("openpilot.cereal.messaging")
   messaging.SubMaster = make_submaster
   monkeypatch.setitem(sys.modules, "openpilot.cereal.messaging", messaging)
+  # Other suites may already have cached the real submodule on its package.
+  monkeypatch.setattr(sys.modules["openpilot.cereal"], "messaging", messaging, raising=False)
   SentryMode(
     config_store=ConfigStore(), store=FailingStore(), params=Params(), volatile_params=Params(),
     capture=object(), clock=lambda: 100.0,

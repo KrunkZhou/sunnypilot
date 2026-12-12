@@ -13,7 +13,7 @@ import pytest
 
 
 @pytest.mark.parametrize("scenario", [
-  "consent_cancel", "consent_confirm", "sensitivity", "warning", "save_failure", "legacy_high", "existing_high",
+  "consent_cancel", "consent_confirm", "sensitivity", "warning", "save_failure", "legacy_high", "existing_high", "current_low",
   "driver_exit", "driver_exit_failure", "waiting_for_door_open", "waiting_for_door_close", "door_signal_unavailable",
   "stale_door_status", "runtime_error",
 ])
@@ -54,10 +54,11 @@ def _exercise_scenario(scenario: str, temporary_root: Path) -> None:
           patch.object(sentry, "runtime_params", return_value=SimpleNamespace(get=lambda _key: None))):
       base = NavScroller()
       gui_app.push_widget(base)
-      if scenario in ("legacy_high", "existing_high"):
+      if scenario in ("legacy_high", "existing_high", "current_low"):
         old_store = SentryConfigStore()
         old_store.initialize()
-        (old_store.config_dir / "motion_threshold_mps2").write_text("0.01\n" if scenario == "legacy_high" else "0.02\n")
+        threshold = {"legacy_high": "0.01", "existing_high": "0.02", "current_low": "0.12"}[scenario]
+        (old_store.config_dir / "motion_threshold_mps2").write_text(f"{threshold}\n")
       panel = sentry.SentryLayoutMici()
       gui_app.push_widget(panel)
       enabled, sensitivity, warning = panel._scroller.items[:3]
@@ -133,15 +134,27 @@ def _exercise_scenario(scenario: str, temporary_root: Path) -> None:
         gui_app.pop_widget()
         gui_app.push_widget(panel)
         click(toggle)
-        assert (store.config_dir / field).read_text() == ("0.02\n" if scenario == "sensitivity" else "5\n")
+        assert (store.config_dir / field).read_text() == ("0.12\n" if scenario == "sensitivity" else "5\n")
+        if scenario == "sensitivity":
+          click(toggle)
+          assert sensitivity.value == "high"
+          assert store.load().motion_threshold_mps2 == 0.04
 
       elif scenario in ("legacy_high", "existing_high"):
         assert sensitivity.value == "high"
         assert panel.config_error is None
-        assert (store.config_dir / "motion_threshold_mps2").read_text() == "0.02\n"
+        assert (store.config_dir / "motion_threshold_mps2").read_text() == "0.04\n"
         click(sensitivity)
         assert sensitivity.value == "standard"
-        assert (store.config_dir / "motion_threshold_mps2").read_text() == "0.04\n"
+        assert (store.config_dir / "motion_threshold_mps2").read_text() == "0.08\n"
+
+      elif scenario == "current_low":
+        assert sensitivity.value == "low"
+        assert panel.config_error is None
+        assert store.load().motion_threshold_mps2 == 0.12
+        click(sensitivity)
+        assert sensitivity.value == "high"
+        assert store.load().motion_threshold_mps2 == 0.04
 
       elif scenario == "driver_exit":
         click(driver_exit)
@@ -192,12 +205,15 @@ def _exercise_scenario(scenario: str, temporary_root: Path) -> None:
           assert panel._status.value == "daemon unavailable"
           assert "Disk error" in status_dialog._card.value
         else:
-          assert panel._status.value == scenario.replace("_", " ")
-          assert "90-second" in status_dialog._card.value
+          label, detail = {
+            "waiting_for_door_open": ("waiting door", "Ignition is off"),
+            "waiting_for_door_close": ("waiting door close", "The driver's door was opened"),
+            "door_signal_unavailable": ("waiting door", "Might be unavailable"),
+          }[scenario]
+          assert panel._status.value == label
+          assert detail in status_dialog._card.value
+          assert "No driver door CAN frames" in status_dialog._card.value
           assert "Restart the device" not in status_dialog._card.value
-          if scenario == "door_signal_unavailable":
-            assert "USB power" in status_dialog._card.value
-            assert "Turn off wait for driver exit" in status_dialog._card.value
 
       elif scenario == "save_failure":
         with patch("openpilot.system.sentryd.config.os.fsync", side_effect=OSError(errno.ENOSPC, "No space left on device")):
@@ -207,7 +223,7 @@ def _exercise_scenario(scenario: str, temporary_root: Path) -> None:
         assert error_dialog._card.text == "Sentry setting was not saved"
         assert "No space left on device" in error_dialog._card.value
         assert panel.enabled is False
-        assert sensitivity.value == "standard"
+        assert sensitivity.value == "high"
         assert store.load().motion_threshold_mps2 == 0.04
         assert (store.config_dir / "motion_threshold_mps2").read_text() == "0.04\n"
 
@@ -215,7 +231,7 @@ def _exercise_scenario(scenario: str, temporary_root: Path) -> None:
         assert panel.enabled is True
         click(sensitivity)
         assert gui_app._nav_stack[-1] is panel
-        assert sensitivity.value == "low"
+        assert sensitivity.value == "standard"
         assert store.load().motion_threshold_mps2 == 0.08
       else:
         raise AssertionError(f"unknown scenario: {scenario}")

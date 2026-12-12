@@ -129,7 +129,11 @@ class DownloadHandler(http.server.BaseHTTPRequestHandler):
 
 @contextlib.contextmanager
 def threaded_server(handler):
-  server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+  class DownloadHTTPServer(http.server.ThreadingHTTPServer):
+    # Accept a full worker burst without inducing unrelated connection-reset retries.
+    request_queue_size = manager_module.MAX_CONCURRENT_PIECES + 1
+
+  server = DownloadHTTPServer(('127.0.0.1', 0), handler)
   thread = threading.Thread(target=server.serve_forever)
   thread.start()
   try:
