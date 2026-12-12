@@ -60,6 +60,20 @@ class TestCruisePolicy(unittest.TestCase):
     self.assertAlmostEqual(self.accel(0., 40., 1., -.5, DT), -.5)
     self.assertAlmostEqual(self.accel(0., 40., 1., 1., DT), 1. - .75 * DT)
 
+  def test_force_deceleration_reaches_upstream_minimum_with_custom_slew(self):
+    minimum = self.policy['A_FORCE_DECEL_MIN']
+    self.assertEqual(minimum, -1.2)
+    previous = 0.
+    for _ in range(50):
+      acceleration = self.accel(0., 20., previous, previous, DT, minimum)
+      self.assertLessEqual(abs(acceleration - previous), .065 + 1e-8)
+      previous = acceleration
+    self.assertAlmostEqual(previous, minimum)
+    self.assertAlmostEqual(self.accel(0., 20., 0., 0., 10.), -.5)
+
+  def test_speed_error_within_jerk_limit_needs_no_additional_smoothing(self):
+    self.assertAlmostEqual(self.accel(20.05, 20., 0., 0., DT), .05)
+
   def test_global_acceleration_limit_remains_authoritative(self):
     self.policy['ACCEL_MAX'] = 1.
     self.assertAlmostEqual(self.accel(30., 20., 0., 0., 10.), 1.)
