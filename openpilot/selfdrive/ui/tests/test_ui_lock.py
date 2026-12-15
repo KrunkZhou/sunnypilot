@@ -264,7 +264,12 @@ def _exercise(scenario):
       result.__dict__.update(attributes)
       sys.modules[name] = result
 
-    module("openpilot.cereal.messaging", PubMaster=Mock())
+    from openpilot.cereal import log
+
+    class AlertMessages(dict):
+      updated = {"selfdriveState": True}
+
+    module("openpilot.cereal.messaging", PubMaster=Mock(), SubMaster=AlertMessages)
     module("openpilot.selfdrive.ui.layouts.home", HomeLayout=Home, HomeLayoutState=HomeState, REFRESH_INTERVAL=10.0)
     module("openpilot.selfdrive.ui.mici.layouts.home", MiciHomeLayout=Home)
     module("openpilot.selfdrive.ui.sunnypilot.layouts.home", HomeLayoutSP=Home)
@@ -293,11 +298,25 @@ def _exercise(scenario):
     home = main._home_layout
     lock.render = Mock()
     main._settings_layout = Base()
-    renderer = SimpleNamespace(get_alert=Mock(return_value=None))
-    road = SimpleNamespace(_alert_renderer=renderer, alert_renderer=renderer)
+    road = Base()
     main._car_onroad_layout = road
     main._body_onroad_layout = road
     main._scroll_to = Mock()
+
+    def check_alert_preemption():
+      state.ui_state.started = True
+      main._handle_ui_lock()
+      lock.request_pin()
+      # Use the shared alert logic. A stale alert must not close the PIN, but a current one must.
+      alert = log.SelfdriveState.new_message(alertSize="full", alertStatus="critical")
+      state.ui_state.sm = AlertMessages(state.ui_state.sm, selfdriveState=alert)
+      state.ui_state.received_since_started = Mock(return_value=False)
+      main._handle_ui_lock()
+      assert lock.pin_open
+      state.ui_state.received_since_started.return_value = True
+      main._handle_ui_lock()
+      assert not lock.pin_open
+
     if scenario == "mici":
       home._update_state()
       home._render(rl.Rectangle(0, 0, 536, 240))
@@ -321,11 +340,7 @@ def _exercise(scenario):
       main._scroll_to.reset_mock()
       main._handle_ui_lock()
       main._scroll_to.assert_not_called()  # An alert/drive page on the root stays selected.
-      state.ui_state.started = True
-      main._handle_ui_lock()
-      lock.request_pin()
-      renderer.get_alert.return_value = object()
-      main._handle_ui_lock()
+      check_alert_preemption()
       assert gui_app.get_active_widget() is main and main._scroll_to.call_args.args[0] is road
       controller.snapshot = snapshot(False, "2")
       lock.tick()
@@ -369,12 +384,7 @@ def _exercise(scenario):
       gui_app.push_widget(Base())
       main._handle_ui_lock()
       assert gui_app.get_active_widget() is main and main._current_mode == main_module.MainState.HOME
-      state.ui_state.started = True
-      main._handle_ui_lock()
-      lock.request_pin()
-      renderer.get_alert.return_value = object()
-      road.show_event = Mock()
-      main._handle_ui_lock()
+      check_alert_preemption()
       assert gui_app.get_active_widget() is main and main._current_mode == main_module.MainState.ONROAD
 
 

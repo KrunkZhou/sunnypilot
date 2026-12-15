@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 import json
 import selectors
 import socket
+from datetime import UTC, datetime
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -411,6 +412,23 @@ class TestRpcOverSession(OpenpilotTestCase):
     assert got["result"] == {"values": {"CarParamsSP": "x", "SunnylinkTempFault": None}}
     refused = phone.rpc("params.set", 0.0, {"values": {"CarParamsSP": "y", "BluetoothAllowed": False}})
     assert refused["error"]["code"] == -32001 and h.params.data["CarParamsSP"] == "x"
+
+  def test_params_get_omits_local_pairing_state(self, mocker):
+    h, phone = self.session(mocker)
+    h.params.known.add(cp.WINDOW_KEY)
+    h.params.data.update({cp.WINDOW_KEY: {"state": "open", "code": "12340000"}, "BluetoothAllowed": True, "CarParamsSP": b"raw"})
+    keys = [grants.GRANTS_KEY, cp.WINDOW_KEY, "BluetoothAllowed", "CarParamsSP", "Unknown"]
+    result = phone.rpc("params.get", 0.0, {"keys": keys})["result"]
+    assert result["values"] == {"BluetoothAllowed": True, "CarParamsSP": None, "Unknown": None}
+
+  def test_params_get_serializes_time_without_dropping_session(self, mocker):
+    h, phone = self.session(mocker)
+    h.params.known.update({"InstallDate", "LastUpdateTime"})
+    h.params.types.update({"InstallDate": ParamKeyType.TIME, "LastUpdateTime": ParamKeyType.TIME})
+    h.params.data["InstallDate"] = datetime(2026, 12, 14, 12, 30, tzinfo=UTC)
+    result = phone.rpc("params.get", 0.0, {"keys": ["InstallDate", "LastUpdateTime"]})["result"]
+    assert result["values"] == {"InstallDate": "2026-12-14 12:30:00+00:00", "LastUpdateTime": None}
+    assert phone.rpc("params.get", 0.0, {"keys": ["DongleId"]})["result"] == {"values": {"DongleId": "dongle"}}
 
   def test_params_set_writes_nothing_on_a_bad_value(self, mocker):
     h, phone = self.session(mocker)

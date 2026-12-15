@@ -326,10 +326,6 @@ class WifiManager:
     return self._tethering_password
 
   @property
-  def tethering_ssid(self) -> str:
-    return self._tethering_ssid
-
-  @property
   def navigation_network_ready(self) -> bool:
     return self._initial_state_ready and self._wifi_device is not None and self._tethering_ssid in self._connections
 
