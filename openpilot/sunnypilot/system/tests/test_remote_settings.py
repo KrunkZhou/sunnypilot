@@ -270,6 +270,7 @@ class TestRemoteSettings(unittest.TestCase):
     self.assertEqual(service.set_setting("OffroadMode", True, False, True)["status"], "rejected")
     service.state = lambda: remote.DeviceState(True, False)
     self.assertEqual(service.set_setting("OffroadMode", True, False)["status"], "rejected")
+    self.assertEqual(params.writes, [])
     self.assertEqual(service.set_setting("OffroadMode", True, False, True)["status"], "saved")
 
   def test_recording_lock(self):
@@ -343,7 +344,8 @@ class TestRemoteSettings(unittest.TestCase):
     service = remote.RemoteSettings(params, definition, lambda: {"brand": "toyota"}, lambda: remote.DeviceState(False, False))
     snapshot = service.snapshot()
     self.assertEqual(snapshot["version"], 1)
-    self.assertEqual(len(rows(snapshot)), 88)
+    self.assertEqual(len(rows(snapshot)), 89)
+    self.assertIn("ToyotaEnhancedBsm", rows(snapshot))
     self.assertIn("NavigationEnabled", rows(snapshot))
     self.assertNotIn("ExperimentalMode", rows(snapshot))
     self.assertNotIn("AccelBoostSP", rows(snapshot))
@@ -359,6 +361,25 @@ class TestRemoteSettings(unittest.TestCase):
           if field in row:
             self.assertIsInstance(row[field], (int, float))
     self.assertEqual(params.writes, [])
+
+  def test_toyota_enhanced_bsm_requires_supported_vehicle_and_disengagement(self):
+    source = Path(__file__).resolve().parents[3]
+    definition = json.loads((source / "sunnypilot/sunnylink/settings_ui.json").read_text())
+    key = "ToyotaEnhancedBsm"
+    for brand, available, engaged, editable in (
+      ("toyota", True, False, True), ("toyota", False, False, False),
+      ("toyota", True, True, False), ("toyota", True, None, False), ("tesla", True, False, False),
+    ):
+      with self.subTest(brand=brand, available=available, engaged=engaged):
+        params = FakeParams({key: False, "IsOffroad": False})
+        caps = {"brand": brand, "toyota_enhanced_bsm_available": available}
+        service = remote.RemoteSettings(params, definition, caps.copy, lambda engaged=engaged: remote.DeviceState(True, engaged))
+        row = rows(service.snapshot())[key]
+        self.assertEqual(row["visible"], brand == "toyota")
+        self.assertEqual(row["editable"], editable)
+        result = service.set_setting(key, True, False)
+        self.assertEqual(result["status"], "saved" if editable else "rejected")
+        self.assertEqual(params.writes, [(key, True)] if editable else [])
 
 
 class TestPortableAthenaRegistration(unittest.TestCase):

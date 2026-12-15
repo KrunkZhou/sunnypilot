@@ -5,6 +5,7 @@ from openpilot.selfdrive.ui.mici.layouts.home import MiciHomeLayout
 from openpilot.selfdrive.ui.mici.layouts.settings.settings import SettingsLayout
 from openpilot.selfdrive.ui.mici.layouts.offroad_alerts import MiciOffroadAlerts
 from openpilot.selfdrive.ui.mici.onroad.augmented_road_view import AugmentedRoadView
+from openpilot.selfdrive.ui.onroad.alert_renderer import get_alert
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.mici.layouts.onboarding import OnboardingWindow
 from openpilot.selfdrive.ui.body.layouts.onroad import BodyLayout
@@ -118,7 +119,7 @@ class MiciMainLayout(Scroller):
       self._scroll_to(self._onroad_layout if ui_state.started else self._home_layout)
     alert = None
     if self._ui_lock.pin_open and ui_state.started and not ui_state.is_body:
-      alert = self._car_onroad_layout._alert_renderer.get_alert(ui_state.sm)
+      alert = get_alert(ui_state.sm)
     if self._ui_lock.preempt_for_driving(ui_state.started, ui_state.sm['carState'].standstill, alert):
       self._scroll_to(self._onroad_layout)
 

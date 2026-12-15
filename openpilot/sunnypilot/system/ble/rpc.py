@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 import base64
 import gzip
 import json
+from datetime import datetime
 
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import ParamKeyType
@@ -217,9 +218,13 @@ class Rpc:
     known = self._known()
     values = {}
     for key in keys:
+      if is_local_param(key):
+        continue
       value = self._params.get(key, return_default=True) if key in known else None
       if value is None and key in known:
         value = UNSET_VALUES.get(self._params.get_type(key))
+      if isinstance(value, datetime):
+        value = str(value)  # match Sunnylink's text representation of TIME params
       values[key] = None if isinstance(value, bytes) else value  # raw bytes have no JSON form
     return {"values": values}
 

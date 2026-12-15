@@ -6,6 +6,7 @@ from openpilot.system.ui.widgets import Widget
 from openpilot.selfdrive.ui.layouts.sidebar import Sidebar, SIDEBAR_WIDTH
 from openpilot.selfdrive.ui.layouts.home import HomeLayout
 from openpilot.selfdrive.ui.layouts.settings.settings import SettingsLayout, PanelType
+from openpilot.selfdrive.ui.onroad.alert_renderer import get_alert
 from openpilot.selfdrive.ui.onroad.augmented_road_view import AugmentedRoadView
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.layouts.onboarding import OnboardingWindow
@@ -148,7 +149,7 @@ class MainLayout(Widget):
       self._set_mode_for_state()
     alert = None
     if self._ui_lock.pin_open and ui_state.started and not ui_state.is_body:
-      alert = self._layouts[MainState.ONROAD].alert_renderer.get_alert(ui_state.sm)
+      alert = get_alert(ui_state.sm)
     if self._ui_lock.preempt_for_driving(ui_state.started, ui_state.sm['carState'].standstill, alert):
       self._set_mode_for_state()
 
