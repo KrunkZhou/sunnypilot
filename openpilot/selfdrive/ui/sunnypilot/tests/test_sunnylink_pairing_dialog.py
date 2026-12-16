@@ -17,6 +17,6 @@ class TestSunnylinkPairingDialog(OpenpilotTestCase):
     dialog = object.__new__(SunnylinkPairingDialog)
     dialog.qr_texture = None
     dialog._sponsor_pairing = False
-    with mock.patch.object(sunnylink_pairing_dialog, "make_texture") as make_texture:
+    with mock.patch.object(sunnylink_pairing_dialog, "make_texture", return_value=None) as make_texture:
       dialog._generate_qr_code()
     make_texture.assert_called_once_with("https://github.com/sponsors/sunnyhaibin")

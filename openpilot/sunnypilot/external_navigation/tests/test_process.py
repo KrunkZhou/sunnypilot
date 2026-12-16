@@ -30,9 +30,10 @@ class ProcessTests(unittest.TestCase):
         return self.exitcode is None
     def kill(pid, sig):
       next(child for child in self.children if child.pid == pid).exitcode = -sig
+    self.os = SimpleNamespace(getpgid=Mock(return_value=1), kill=Mock(side_effect=kill), killpg=Mock(side_effect=kill))
     namespace = {'ABC': ABC, 'abstractmethod': abstractmethod, 'Process': Child,
                  'cloudlog': Mock(), 'launcher': lambda *args: None, 'signal': signal,
-                 'time': SimpleNamespace(monotonic=lambda: self.now), 'os': SimpleNamespace(kill=kill),
+                 'time': SimpleNamespace(monotonic=lambda: self.now), 'os': self.os,
                  'join_process': lambda child, timeout: child.join()}
     root = Path(__file__).resolve().parents[3]
     sources = ((root / 'system/manager/process.py', ('ManagerProcess', 'PythonProcess')),
@@ -91,6 +92,8 @@ class ProcessTests(unittest.TestCase):
     self.process.start()
     child = self.process.proc
     self.process.stop(block=False)
+    self.os.kill.assert_called_once_with(child.pid, signal.SIGINT)
+    self.os.killpg.assert_not_called()
     self.assertTrue(self.process.shutting_down)
     self.assertEqual(child.exitcode, -signal.SIGINT)
     self.process.start()
@@ -99,6 +102,14 @@ class ProcessTests(unittest.TestCase):
     self.assertFalse(self.process.shutting_down)
     self.process.stop()
     self.assertIsNone(self.process.proc)
+
+  def test_stop_signals_group_when_child_is_group_leader(self):
+    self.process.start()
+    child = self.process.proc
+    self.os.getpgid.return_value = child.pid
+    self.process.stop()
+    self.os.killpg.assert_called_once_with(child.pid, signal.SIGINT)
+    self.os.kill.assert_not_called()
 
   def test_spawn_failure_has_backoff_and_no_poisoned_handle(self):
     self.fail_start = True
