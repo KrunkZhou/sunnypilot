@@ -7,7 +7,10 @@ See the LICENSE.md file in the root directory for more details.
 
 import os
 import subprocess
+import tempfile
+from pathlib import Path
 
+from openpilot.selfdrive.modeld import helpers as modeld_helpers
 from openpilot.sunnypilot import get_file_hash
 from openpilot.sunnypilot.models.default_model import MODEL_HASH_PATH, SUPERCOMBO_ONNX_PATH, BIG_MODEL_HASH_PATH, \
                                                       BIG_DRIVING_PKL_PATH, _read_model_name_fields
@@ -25,6 +28,24 @@ def _get_lfs_oid(path: str) -> str:
 
 
 class TestDefaultModel(OpenpilotTestCase):
+  def test_chestnut_requires_downloaded_model_and_warps(self, monkeypatch):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      monkeypatch.setattr(modeld_helpers, "MODELS_DIR", root)
+      files = [root / "big_driving_tinygrad.pkl", root / "big_driving_warp_1344x760_tinygrad.pkl",
+               root / "big_driving_warp_1928x1208_tinygrad.pkl"]
+      for path in files:
+        path.write_bytes(bytes(2048))
+      assert modeld_helpers.chestnut_compiled()
+
+      for path in files:
+        with self.subTest(file=path.name):
+          path.unlink()
+          assert not modeld_helpers.chestnut_compiled()
+          path.write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"0" * 64 + b"\nsize 2048\n")
+          assert not modeld_helpers.chestnut_compiled()
+        path.write_bytes(bytes(2048))
+
   def test_compare_onnx_hashes(self):
     fields = _read_model_name_fields()
     supercombo_hash = get_file_hash(SUPERCOMBO_ONNX_PATH)

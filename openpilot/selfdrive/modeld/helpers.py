@@ -39,4 +39,6 @@ def wait_for_chestnut(timeout: float = 10.) -> None:
     time.sleep(0.1)
 
 def chestnut_compiled() -> bool:
-  return False
+  # Both the big model and its camera warps can be unresolved Git LFS pointers.
+  warps = [MODELS_DIR / f'big_driving_warp_{size}_tinygrad.pkl' for size in ('1344x760', '1928x1208')]
+  return all(path.is_file() and path.stat().st_size > 1024 for path in (modeld_pkl_path(chestnut=True), *warps))
